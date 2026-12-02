@@ -14,6 +14,7 @@ export interface IUser extends Document {
   email: string;
   passwordHash: string;
   profileImage: string;
+  bio: string;
   role: 'user' | 'admin';
   favorites: ChatbotId[];
   preferences: UserPreferences;
@@ -45,6 +46,12 @@ const UserSchema = new Schema<IUser>(
     profileImage: {
       type: String,
       default: 'cosmic-explorer',
+    },
+    bio: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 240,
     },
     role: {
       type: String,

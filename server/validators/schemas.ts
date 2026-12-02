@@ -67,7 +67,12 @@ export const feedbackSchema = z.object({
 });
 
 export const updateSettingsSchema = z.object({
-  name: z.string().trim().min(2).max(80).optional(),
+  name: z
+    .string()
+    .trim()
+    .min(2, 'Full name must be at least 2 characters')
+    .max(80, 'Full name cannot exceed 80 characters')
+    .optional(),
   profileImage: z
     .string()
     .trim()
@@ -81,6 +86,11 @@ export const updateSettingsSchema = z.object({
         /^https?:\/\//i.test(val),
       'Profile image must be a valid avatar preset or http(s) URL'
     )
+    .optional(),
+  bio: z
+    .string()
+    .trim()
+    .max(240, 'Bio cannot exceed 240 characters')
     .optional(),
   favorites: z.array(chatbotIdEnum).max(5).optional(),
   preferences: z
@@ -100,6 +110,40 @@ export const updateSettingsSchema = z.object({
       showFeedbackButtons: z.boolean().optional(),
     })
     .optional(),
+});
+
+export const changePasswordSchema = z
+  .object({
+    currentPassword: z
+      .string()
+      .min(1, 'Current password is required')
+      .max(128),
+    newPassword: z
+      .string()
+      .min(8, 'New password must be at least 8 characters')
+      .max(128, 'New password cannot exceed 128 characters'),
+    confirmPassword: z
+      .string()
+      .min(1, 'Please confirm your new password')
+      .max(128),
+  })
+  .refine((data) => data.newPassword === data.confirmPassword, {
+    message: 'New passwords do not match',
+    path: ['confirmPassword'],
+  })
+  .refine((data) => data.currentPassword !== data.newPassword, {
+    message: 'New password must be different from your current password',
+    path: ['newPassword'],
+  });
+
+export const deleteAccountSchema = z.object({
+  password: z
+    .string()
+    .min(1, 'Please enter your current password to delete your account')
+    .max(128),
+  confirmation: z.literal('DELETE', {
+    message: 'Type DELETE to confirm account deletion',
+  }),
 });
 
 export const claimAdminSchema = z.object({

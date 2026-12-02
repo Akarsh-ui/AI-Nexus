@@ -35,3 +35,11 @@ export async function updateSettings(
 
   res.status(200).json({ user: serializeUser(updated) });
 }
+
+export async function getProfileActivity(
+  req: AuthenticatedRequest,
+  res: Response
+): Promise<void> {
+  const activity = await getDatabaseProvider().getUserActivity(req.user!.id);
+  res.status(200).json({ activity });
+}

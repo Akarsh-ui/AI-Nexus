@@ -10,6 +10,7 @@ import type {
   IDatabaseProvider,
   MessageRecord,
   NewMessageInput,
+  UserActivitySummary,
   UserPreferencesRecord,
   UserRecord,
   UserSettingsUpdate,
@@ -21,6 +22,7 @@ interface SqliteUserRow {
   email: string;
   password_hash: string;
   profile_image: string;
+  bio?: string;
   role: string;
   favorites_json: string;
   preferences_json: string;
@@ -76,6 +78,7 @@ function parseUserRow(row: SqliteUserRow): UserRecord {
     email: row.email,
     passwordHash: row.password_hash,
     profileImage: row.profile_image,
+    bio: row.bio || '',
     role: row.role === 'admin' ? 'admin' : 'user',
     favorites,
     preferences,
@@ -147,6 +150,7 @@ export class DevSqliteDatabaseProvider implements IDatabaseProvider {
           email TEXT NOT NULL UNIQUE,
           password_hash TEXT NOT NULL,
           profile_image TEXT NOT NULL DEFAULT 'cosmic-explorer',
+          bio TEXT NOT NULL DEFAULT '',
           role TEXT NOT NULL DEFAULT 'user',
           favorites_json TEXT NOT NULL DEFAULT '[]',
           preferences_json TEXT NOT NULL DEFAULT '{}',
@@ -181,6 +185,14 @@ export class DevSqliteDatabaseProvider implements IDatabaseProvider {
 
         CREATE INDEX IF NOT EXISTS idx_msg_conv ON messages(conversation_id, seq ASC);
       `);
+
+      const userCols = this.db
+        .prepare('PRAGMA table_info(users)')
+        .all() as Array<{ name: string }>;
+      if (!userCols.some((c) => c.name === 'bio')) {
+        this.db.exec("ALTER TABLE users ADD COLUMN bio TEXT NOT NULL DEFAULT ''");
+      }
+
       this.lastError = null;
       console.log(
         '[AI Nexus] Connected to Development Storage (server-side SQLite adapter).'
@@ -258,6 +270,7 @@ export class DevSqliteDatabaseProvider implements IDatabaseProvider {
       update.profileImage !== undefined
         ? update.profileImage
         : existing.profileImage;
+    const nextBio = update.bio !== undefined ? update.bio : existing.bio;
     const nextFavorites =
       update.favorites !== undefined ? update.favorites : existing.favorites;
 
@@ -273,11 +286,12 @@ export class DevSqliteDatabaseProvider implements IDatabaseProvider {
     const now = new Date().toISOString();
     this.getDb()
       .prepare(
-        `UPDATE users SET name = ?, profile_image = ?, favorites_json = ?, preferences_json = ?, updated_at = ? WHERE id = ?`
+        `UPDATE users SET name = ?, profile_image = ?, bio = ?, favorites_json = ?, preferences_json = ?, updated_at = ? WHERE id = ?`
       )
       .run(
         nextName,
         nextImage,
+        nextBio,
         JSON.stringify(nextFavorites),
         JSON.stringify(nextPrefs),
         now,
@@ -285,6 +299,98 @@ export class DevSqliteDatabaseProvider implements IDatabaseProvider {
       );
 
     return this.findUserById(userId);
+  }
+
+  async updateUserPassword(
+    userId: string,
+    passwordHash: string
+  ): Promise<boolean> {
+    const now = new Date().toISOString();
+    const res = this.getDb()
+      .prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
+      .run(passwordHash, now, userId);
+    return res.changes > 0;
+  }
+
+  async deleteUser(userId: string): Promise<boolean> {
+    const res = this.getDb()
+      .prepare('DELETE FROM users WHERE id = ?')
+      .run(userId);
+    return res.changes > 0;
+  }
+
+  async getUserActivity(userId: string): Promise<UserActivitySummary> {
+    const db = this.getDb();
+    const user = await this.findUserById(userId);
+    const convRows = db
+      .prepare(
+        'SELECT * FROM conversations WHERE user_id = ? ORDER BY updated_at DESC'
+      )
+      .all(userId) as unknown as SqliteConvRow[];
+
+    const botCounts = new Map<
+      ChatbotId,
+      { conversations: number; messages: number }
+    >();
+    let totalMessages = 0;
+    let userMessagesSent = 0;
+    const recentConversations: ConversationSummaryRecord[] = [];
+
+    for (let i = 0; i < convRows.length; i++) {
+      const conv = convRows[i];
+      const msgs = db
+        .prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY seq ASC')
+        .all(conv.id) as unknown as SqliteMsgRow[];
+      const msgLen = msgs.length;
+      totalMessages += msgLen;
+      userMessagesSent += msgs.filter((m) => m.role === 'user').length;
+
+      const botId = conv.chatbot_id as ChatbotId;
+      const prev = botCounts.get(botId) || { conversations: 0, messages: 0 };
+      botCounts.set(botId, {
+        conversations: prev.conversations + 1,
+        messages: prev.messages + msgLen,
+      });
+
+      if (i < 5) {
+        const last = msgs[msgs.length - 1];
+        recentConversations.push({
+          _id: conv.id,
+          chatbotId: botId,
+          title: conv.title,
+          messageCount: msgLen,
+          lastMessagePreview: last ? last.content.slice(0, 120) : '',
+          createdAt: new Date(conv.created_at),
+          updatedAt: new Date(conv.updated_at),
+        });
+      }
+    }
+
+    let mostUsedChatbot: UserActivitySummary['mostUsedChatbot'] = null;
+    for (const [id, stats] of botCounts.entries()) {
+      if (
+        !mostUsedChatbot ||
+        stats.messages > mostUsedChatbot.messages ||
+        (stats.messages === mostUsedChatbot.messages &&
+          stats.conversations > mostUsedChatbot.conversations)
+      ) {
+        mostUsedChatbot = {
+          id,
+          name: CHATBOTS[id]?.name || id,
+          conversations: stats.conversations,
+          messages: stats.messages,
+        };
+      }
+    }
+
+    return {
+      totalConversations: convRows.length,
+      userMessagesSent,
+      totalMessages,
+      favoriteExpertsCount: user?.favorites?.length || 0,
+      mostUsedChatbot,
+      recentConversations,
+    };
   }
 
   async countAdmins(): Promise<number> {

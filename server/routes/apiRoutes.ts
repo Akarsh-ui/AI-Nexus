@@ -5,7 +5,14 @@ import {
   getAdminAnalytics,
   getAdminSetupStatus,
 } from '../controllers/adminController.ts';
-import { login, logout, me, register } from '../controllers/authController.ts';
+import {
+  changePassword,
+  deleteAccount,
+  login,
+  logout,
+  me,
+  register,
+} from '../controllers/authController.ts';
 import { getChatbotById, listChatbots } from '../controllers/chatbotController.ts';
 import {
   regenerateMessage,
@@ -20,7 +27,11 @@ import {
   listConversations,
   renameConversation,
 } from '../controllers/conversationController.ts';
-import { getSettings, updateSettings } from '../controllers/settingsController.ts';
+import {
+  getProfileActivity,
+  getSettings,
+  updateSettings,
+} from '../controllers/settingsController.ts';
 import { getServiceStatus } from '../config/env.ts';
 import { getAIProvider } from '../providers/ai/index.ts';
 import { getDatabaseProvider } from '../providers/db/index.ts';
@@ -74,6 +85,8 @@ router.post('/auth/register', authLimiter, requireDatabase, register);
 router.post('/auth/login', authLimiter, requireDatabase, login);
 router.post('/auth/logout', logout);
 router.get('/auth/me', requireDatabase, requireAuth, me);
+router.post('/auth/change-password', authLimiter, requireDatabase, requireAuth, changePassword);
+router.delete('/auth/account', authLimiter, requireDatabase, requireAuth, deleteAccount);
 
 // Conversations
 router.post('/conversations', requireDatabase, requireAuth, createConversation);
@@ -88,7 +101,8 @@ router.post('/chat/:chatbotId', chatLimiter, requireDatabase, requireAuth, sendC
 router.post('/messages/:id/feedback', requireDatabase, requireAuth, submitMessageFeedback);
 router.post('/messages/:id/regenerate', chatLimiter, requireDatabase, requireAuth, regenerateMessage);
 
-// Settings
+// Profile & Settings
+router.get('/profile/activity', requireDatabase, requireAuth, getProfileActivity);
 router.get('/settings', requireDatabase, requireAuth, getSettings);
 router.put('/settings', requireDatabase, requireAuth, updateSettings);
 

@@ -30,11 +30,13 @@ interface AuthContextValue {
   setThemeLocal: (theme: 'dark' | 'light') => void;
   loginSuccess: (user: UserProfile, token: string) => void;
   logout: () => Promise<void>;
+  deleteAccount: (payload: { password: string; confirmation: 'DELETE' }) => Promise<void>;
   refreshUser: () => Promise<void>;
   refreshHealth: () => Promise<void>;
   updatePreferences: (payload: {
     name?: string;
     profileImage?: string;
+    bio?: string;
     favorites?: ChatbotId[];
     preferences?: Partial<UserPreferences>;
   }) => Promise<UserProfile>;
@@ -161,6 +163,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const deleteAccount = useCallback(
+    async (payload: { password: string; confirmation: 'DELETE' }) => {
+      await api.deleteAccount(payload);
+      setInMemoryToken(null);
+      setUser(null);
+    },
+    []
+  );
+
   const setThemeLocal = useCallback((nextTheme: 'dark' | 'light') => {
     setTheme(nextTheme);
   }, []);
@@ -169,6 +180,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     async (payload: {
       name?: string;
       profileImage?: string;
+      bio?: string;
       favorites?: ChatbotId[];
       preferences?: Partial<UserPreferences>;
     }) => {
@@ -214,6 +226,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setThemeLocal,
         loginSuccess,
         logout,
+        deleteAccount,
         refreshUser,
         refreshHealth,
         updatePreferences,

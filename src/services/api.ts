@@ -6,6 +6,7 @@ import type {
   ConversationDetail,
   ConversationSummary,
   ServiceHealth,
+  UserActivityData,
   UserPreferences,
   UserProfile,
 } from '../types/index.ts';
@@ -133,9 +134,29 @@ export const api = {
       }
     ),
 
+  getProfileActivity: () =>
+    requestJson<{ activity: UserActivityData }>('/api/profile/activity'),
+
+  changePassword: (payload: {
+    currentPassword: string;
+    newPassword: string;
+    confirmPassword: string;
+  }) =>
+    requestJson<{ message: string }>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteAccount: (payload: { password: string; confirmation: 'DELETE' }) =>
+    requestJson<{ message: string }>('/api/auth/account', {
+      method: 'DELETE',
+      body: JSON.stringify(payload),
+    }),
+
   updateSettings: (payload: {
     name?: string;
     profileImage?: string;
+    bio?: string;
     favorites?: ChatbotId[];
     preferences?: Partial<UserPreferences>;
   }) =>

@@ -11,6 +11,7 @@ import { ChatWorkspacePage } from './pages/ChatWorkspacePage.tsx';
 import { ChatsArchivePage } from './pages/ChatsArchivePage.tsx';
 import { DashboardPage } from './pages/DashboardPage.tsx';
 import { LandingPage } from './pages/LandingPage.tsx';
+import { ProfilePage } from './pages/ProfilePage.tsx';
 import { SettingsPage } from './pages/SettingsPage.tsx';
 import type { AppView, ChatbotId } from './types/index.ts';
 
@@ -50,6 +51,14 @@ function AppShell() {
       }
     }
   }, [user, isBooting, view, pendingBotId]);
+
+  // Keep default bot aligned with user's preferredChatbot preference when outside chat
+  useEffect(() => {
+    if (user?.preferences?.preferredChatbot && view !== 'chat') {
+      setSelectedBotId(user.preferences.preferredChatbot);
+      setSelectedConversationId(undefined);
+    }
+  }, [user?.preferences?.preferredChatbot, view]);
 
   const activeBot =
     view === 'chat'
@@ -161,8 +170,11 @@ function AppShell() {
                       onOpenChat={openBotChat}
                     />
                   )}
-                  {(view === 'settings' || view === 'profile') && (
-                    <SettingsPage focusSection={view} />
+                  {view === 'settings' && (
+                    <SettingsPage onOpenChat={openBotChat} />
+                  )}
+                  {view === 'profile' && (
+                    <ProfilePage onOpenChat={openBotChat} />
                   )}
                   {view === 'admin' && <AdminAnalyticsPage />}
                 </motion.div>

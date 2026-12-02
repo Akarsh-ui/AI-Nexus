@@ -10,6 +10,7 @@ import type {
   IDatabaseProvider,
   MessageRecord,
   NewMessageInput,
+  UserActivitySummary,
   UserRecord,
   UserSettingsUpdate,
 } from './DatabaseProvider.ts';
@@ -31,6 +32,7 @@ function mapUser(doc: IUser): UserRecord {
     email: doc.email,
     passwordHash: doc.passwordHash,
     profileImage: doc.profileImage,
+    bio: doc.bio || '',
     role: doc.role,
     favorites: (doc.favorites || []) as ChatbotId[],
     preferences: {
@@ -147,6 +149,7 @@ export class MongoDatabaseProvider implements IDatabaseProvider {
 
     if (update.name !== undefined) user.name = update.name;
     if (update.profileImage !== undefined) user.profileImage = update.profileImage;
+    if (update.bio !== undefined) user.bio = update.bio;
     if (update.favorites !== undefined) user.favorites = update.favorites;
 
     if (update.preferences) {
@@ -170,6 +173,105 @@ export class MongoDatabaseProvider implements IDatabaseProvider {
 
     await user.save();
     return mapUser(user);
+  }
+
+  async updateUserPassword(
+    userId: string,
+    passwordHash: string
+  ): Promise<boolean> {
+    if (!mongoose.Types.ObjectId.isValid(userId)) return false;
+    const res = await User.findByIdAndUpdate(userId, { passwordHash });
+    return Boolean(res);
+  }
+
+  async deleteUser(userId: string): Promise<boolean> {
+    if (!mongoose.Types.ObjectId.isValid(userId)) return false;
+    const objectId = new mongoose.Types.ObjectId(userId);
+    await Conversation.deleteMany({ userId: objectId });
+    const deleted = await User.findByIdAndDelete(userId);
+    return Boolean(deleted);
+  }
+
+  async getUserActivity(userId: string): Promise<UserActivitySummary> {
+    if (!mongoose.Types.ObjectId.isValid(userId)) {
+      return {
+        totalConversations: 0,
+        userMessagesSent: 0,
+        totalMessages: 0,
+        favoriteExpertsCount: 0,
+        mostUsedChatbot: null,
+        recentConversations: [],
+      };
+    }
+
+    const [user, docs] = await Promise.all([
+      User.findById(userId).lean(),
+      Conversation.find({ userId: new mongoose.Types.ObjectId(userId) })
+        .sort({ updatedAt: -1 })
+        .lean(),
+    ]);
+
+    const botCounts = new Map<
+      ChatbotId,
+      { conversations: number; messages: number }
+    >();
+    let totalMessages = 0;
+    let userMessagesSent = 0;
+
+    for (const c of docs) {
+      const msgLen = c.messages.length;
+      totalMessages += msgLen;
+      const sentCount = c.messages.filter((m) => m.role === 'user').length;
+      userMessagesSent += sentCount;
+
+      const botId = c.chatbotId as ChatbotId;
+      const prev = botCounts.get(botId) || { conversations: 0, messages: 0 };
+      botCounts.set(botId, {
+        conversations: prev.conversations + 1,
+        messages: prev.messages + msgLen,
+      });
+    }
+
+    let mostUsedChatbot: UserActivitySummary['mostUsedChatbot'] = null;
+    for (const [id, stats] of botCounts.entries()) {
+      if (
+        !mostUsedChatbot ||
+        stats.messages > mostUsedChatbot.messages ||
+        (stats.messages === mostUsedChatbot.messages &&
+          stats.conversations > mostUsedChatbot.conversations)
+      ) {
+        mostUsedChatbot = {
+          id,
+          name: CHATBOTS[id]?.name || id,
+          conversations: stats.conversations,
+          messages: stats.messages,
+        };
+      }
+    }
+
+    const recentConversations: ConversationSummaryRecord[] = docs
+      .slice(0, 5)
+      .map((c) => ({
+        _id: c._id.toString(),
+        chatbotId: c.chatbotId,
+        title: c.title,
+        messageCount: c.messages.length,
+        lastMessagePreview:
+          c.messages.length > 0
+            ? c.messages[c.messages.length - 1].content.slice(0, 120)
+            : '',
+        createdAt: c.createdAt,
+        updatedAt: c.updatedAt,
+      }));
+
+    return {
+      totalConversations: docs.length,
+      userMessagesSent,
+      totalMessages,
+      favoriteExpertsCount: user?.favorites?.length || 0,
+      mostUsedChatbot,
+      recentConversations,
+    };
   }
 
   async countAdmins(): Promise<number> {

@@ -8,7 +8,12 @@ import {
   type SafeUserRecord,
 } from '../middleware/auth.ts';
 import { getDatabaseProvider, type UserRecord } from '../providers/db/index.ts';
-import { loginSchema, registerSchema } from '../validators/schemas.ts';
+import {
+  changePasswordSchema,
+  deleteAccountSchema,
+  loginSchema,
+  registerSchema,
+} from '../validators/schemas.ts';
 
 function serializeUser(user: UserRecord | SafeUserRecord) {
   return {
@@ -16,6 +21,7 @@ function serializeUser(user: UserRecord | SafeUserRecord) {
     name: user.name,
     email: user.email,
     profileImage: user.profileImage,
+    bio: user.bio || '',
     role: user.role,
     favorites: user.favorites || [],
     preferences: {
@@ -110,6 +116,94 @@ export async function me(req: AuthenticatedRequest, res: Response): Promise<void
     return;
   }
   res.status(200).json({ user: serializeUser(req.user) });
+}
+
+export async function changePassword(
+  req: AuthenticatedRequest,
+  res: Response
+): Promise<void> {
+  if (!req.user) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
+  const parsed = changePasswordSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || 'Invalid password change input.',
+    });
+    return;
+  }
+
+  const db = getDatabaseProvider();
+  const userRecord = await db.findUserById(req.user.id);
+  if (!userRecord) {
+    res.status(404).json({ error: 'User account not found.' });
+    return;
+  }
+
+  const isCurrentValid = await bcrypt.compare(
+    parsed.data.currentPassword,
+    userRecord.passwordHash
+  );
+  if (!isCurrentValid) {
+    res.status(401).json({ error: 'Current password is incorrect.' });
+    return;
+  }
+
+  const nextHash = await bcrypt.hash(parsed.data.newPassword, 12);
+  const updated = await db.updateUserPassword(req.user.id, nextHash);
+  if (!updated) {
+    res.status(500).json({ error: 'Unable to update password right now.' });
+    return;
+  }
+
+  res.status(200).json({ message: 'Your password has been updated.' });
+}
+
+export async function deleteAccount(
+  req: AuthenticatedRequest,
+  res: Response
+): Promise<void> {
+  if (!req.user) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
+  const parsed = deleteAccountSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error:
+        parsed.error.issues[0]?.message ||
+        'Invalid account deletion confirmation.',
+    });
+    return;
+  }
+
+  const db = getDatabaseProvider();
+  const userRecord = await db.findUserById(req.user.id);
+  if (!userRecord) {
+    res.status(404).json({ error: 'User account not found.' });
+    return;
+  }
+
+  const isPasswordValid = await bcrypt.compare(
+    parsed.data.password,
+    userRecord.passwordHash
+  );
+  if (!isPasswordValid) {
+    res.status(401).json({ error: 'Incorrect password. Account was not deleted.' });
+    return;
+  }
+
+  const deleted = await db.deleteUser(req.user.id);
+  if (!deleted) {
+    res.status(500).json({ error: 'Unable to delete account right now.' });
+    return;
+  }
+
+  clearAuthCookie(res);
+  res.status(200).json({ message: 'Your account and all data have been deleted.' });
 }
 
 export { serializeUser };

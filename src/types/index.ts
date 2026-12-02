@@ -37,10 +37,25 @@ export interface UserProfile {
   name: string;
   email: string;
   profileImage: string;
+  bio?: string;
   role: 'user' | 'admin';
   favorites: ChatbotId[];
   preferences: UserPreferences;
   createdAt: string;
+}
+
+export interface UserActivityData {
+  totalConversations: number;
+  userMessagesSent: number;
+  totalMessages: number;
+  favoriteExpertsCount: number;
+  mostUsedChatbot: {
+    id: ChatbotId;
+    name: string;
+    conversations: number;
+    messages: number;
+  } | null;
+  recentConversations: ConversationSummary[];
 }
 
 export interface ChatMessage {

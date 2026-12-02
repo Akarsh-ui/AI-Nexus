@@ -14,6 +14,7 @@ export interface UserRecord {
   email: string;
   passwordHash: string;
   profileImage: string;
+  bio: string;
   role: 'user' | 'admin';
   favorites: ChatbotId[];
   preferences: UserPreferencesRecord;
@@ -54,8 +55,23 @@ export interface ConversationSummaryRecord {
 export interface UserSettingsUpdate {
   name?: string;
   profileImage?: string;
+  bio?: string;
   favorites?: ChatbotId[];
   preferences?: Partial<UserPreferencesRecord>;
+}
+
+export interface UserActivitySummary {
+  totalConversations: number;
+  userMessagesSent: number;
+  totalMessages: number;
+  favoriteExpertsCount: number;
+  mostUsedChatbot: {
+    id: ChatbotId;
+    name: string;
+    conversations: number;
+    messages: number;
+  } | null;
+  recentConversations: ConversationSummaryRecord[];
 }
 
 export interface NewMessageInput {
@@ -125,6 +141,9 @@ export interface IDatabaseProvider {
     userId: string,
     update: UserSettingsUpdate
   ): Promise<UserRecord | null>;
+  updateUserPassword(userId: string, passwordHash: string): Promise<boolean>;
+  deleteUser(userId: string): Promise<boolean>;
+  getUserActivity(userId: string): Promise<UserActivitySummary>;
   countAdmins(): Promise<number>;
   setUserRole(userId: string, role: 'user' | 'admin'): Promise<UserRecord | null>;
 
