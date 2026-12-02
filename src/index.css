@@ -1,0 +1,105 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Outfit', system-ui, sans-serif;
+    --font-sans: 'Plus Jakarta Sans', system-ui, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+/* Custom cosmic scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(139, 92, 246, 0.28);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(139, 92, 246, 0.5);
+}
+
+/* Markdown prose styles inside chat bubbles */
+.nexus-markdown p {
+  margin-bottom: 0.65rem;
+  line-height: 1.65;
+}
+.nexus-markdown p:last-child {
+  margin-bottom: 0;
+}
+.nexus-markdown h1,
+.nexus-markdown h2,
+.nexus-markdown h3 {
+  font-family: var(--font-display);
+  font-weight: 700;
+  margin-top: 1rem;
+  margin-bottom: 0.45rem;
+}
+.nexus-markdown h1 { font-size: 1.25rem; }
+.nexus-markdown h2 { font-size: 1.1rem; }
+.nexus-markdown h3 { font-size: 1rem; }
+.nexus-markdown ul,
+.nexus-markdown ol {
+  margin: 0.5rem 0 0.75rem 1.25rem;
+}
+.nexus-markdown ul { list-style-type: disc; }
+.nexus-markdown ol { list-style-type: decimal; }
+.nexus-markdown li {
+  margin-bottom: 0.25rem;
+  line-height: 1.6;
+}
+.nexus-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.75rem 0;
+  font-size: 0.875rem;
+}
+.nexus-markdown th,
+.nexus-markdown td {
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  padding: 0.45rem 0.65rem;
+  text-align: left;
+}
+.nexus-markdown th {
+  background: rgba(139, 92, 246, 0.12);
+  font-weight: 600;
+}
+.nexus-markdown blockquote {
+  border-left: 2px solid rgba(167, 139, 250, 0.6);
+  padding-left: 0.85rem;
+  margin: 0.65rem 0;
+  opacity: 0.9;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

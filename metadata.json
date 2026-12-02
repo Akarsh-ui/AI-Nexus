@@ -1,0 +1,8 @@
+{
+  "name": "AI Nexus",
+  "description": "Your World of Specialized AI — Choose. Chat. Explore.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
