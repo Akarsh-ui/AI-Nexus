@@ -10,6 +10,19 @@ export interface TopicValidationResult {
   reason: string;
 }
 
+export interface RetryStatusInfo {
+  attempt: number;
+  maxAttempts: number;
+  delayMs: number;
+  model: string;
+  code: string;
+}
+
+export interface StreamReplyOptions {
+  signal?: AbortSignal;
+  onRetry?: (info: RetryStatusInfo) => void;
+}
+
 export interface IAIProvider {
   readonly providerName: string;
   isConfigured(): boolean;
@@ -22,6 +35,7 @@ export interface IAIProvider {
     chatbotId: ChatbotId,
     history: ChatHistoryItem[],
     userMessage: string,
-    onChunk: (chunkText: string) => void
+    onChunk: (chunkText: string) => void,
+    options?: StreamReplyOptions
   ): Promise<string>;
 }

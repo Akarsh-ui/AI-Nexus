@@ -60,6 +60,7 @@ export function ChatWorkspacePage({
   const [inputText, setInputText] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
   const [streamingText, setStreamingText] = useState('');
+  const [retryStatusText, setRetryStatusText] = useState<string | null>(null);
   const [remoteTyping, setRemoteTyping] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [lastFailedPrompt, setLastFailedPrompt] = useState<string | null>(null);
@@ -118,6 +119,7 @@ export function ChatWorkspacePage({
     setIsStreaming(false);
     setMessages([]);
     setStreamingText('');
+    setRetryStatusText(null);
     setErrorBanner(null);
     setLastFailedPrompt(null);
     setConfirmDeleteId(null);
@@ -176,6 +178,7 @@ export function ChatWorkspacePage({
     setActiveTitle('New Conversation');
     setMessages([]);
     setStreamingText('');
+    setRetryStatusText(null);
     setErrorBanner(null);
     setLastFailedPrompt(null);
     setConfirmDeleteId(null);
@@ -193,6 +196,7 @@ export function ChatWorkspacePage({
 
     setErrorBanner(null);
     setLastFailedPrompt(null);
+    setRetryStatusText(null);
     setInputText('');
 
     const optimisticUserMsg: ChatMessage = {
@@ -204,7 +208,10 @@ export function ChatWorkspacePage({
       status: 'sent',
     };
 
-    setMessages((prev) => [...prev, optimisticUserMsg]);
+    setMessages((prev) => [
+      ...prev.filter((m) => !m._id.startsWith('temp-')),
+      optimisticUserMsg,
+    ]);
     setIsStreaming(true);
     setStreamingText('');
 
@@ -225,12 +232,21 @@ export function ChatWorkspacePage({
             setActiveConversationId(data.conversationId);
             if (data.title) setActiveTitle(data.title);
           },
+          onStatus: (data) => {
+            if (data.state === 'retrying') {
+              setRetryStatusText(
+                data.message || 'AI service is busy. Retrying automatically...'
+              );
+            }
+          },
           onChunk: (chunk) => {
+            setRetryStatusText(null);
             setStreamingText((prev) => prev + chunk);
           },
           onDone: (data) => {
             setIsStreaming(false);
             setRemoteTyping(false);
+            setRetryStatusText(null);
             setStreamingText('');
             setLastFailedPrompt(null);
             setActiveConversationId(data.conversationId);
@@ -238,7 +254,7 @@ export function ChatWorkspacePage({
 
             setMessages((prev) => {
               const withoutTemp = prev.filter(
-                (m) => m._id !== optimisticUserMsg._id
+                (m) => !m._id.startsWith('temp-')
               );
               const nextMsgs = [...withoutTemp];
               if (data.userMessage) nextMsgs.push(data.userMessage);
@@ -251,22 +267,43 @@ export function ChatWorkspacePage({
           onError: (err) => {
             setIsStreaming(false);
             setRemoteTyping(false);
+            setRetryStatusText(null);
             setStreamingText('');
             if (err.code === 'ABORTED') {
               setMessages((prev) =>
-                prev.filter((m) => m._id !== optimisticUserMsg._id)
+                prev.filter((m) => !m._id.startsWith('temp-'))
               );
               return;
             }
-            const codeTag = err.code ? ` [${err.code}]` : '';
+
             setErrorBanner(
-              `${err.error || 'Unable to reach the AI assistant right now. Please try again.'}${codeTag}`
+              err.error ||
+                'Unable to reach the AI assistant right now. Please try again.'
             );
             setLastFailedPrompt(textToSend);
-            setMessages((prev) =>
-              prev.filter((m) => m._id !== optimisticUserMsg._id)
-            );
-            setInputText((current) => (current.trim() ? current : textToSend));
+
+            if (err.alreadyStreamed && err.partialContent?.trim()) {
+              const partialAssistantMsg: ChatMessage = {
+                _id: `temp-partial-${Date.now()}`,
+                role: 'assistant',
+                content: err.partialContent,
+                timestamp: new Date().toISOString(),
+                feedback: null,
+                status: 'error',
+              };
+              setMessages((prev) => [
+                ...prev.filter(
+                  (m) =>
+                    m._id === optimisticUserMsg._id || !m._id.startsWith('temp-')
+                ),
+                partialAssistantMsg,
+              ]);
+            } else {
+              setMessages((prev) =>
+                prev.filter((m) => m._id !== optimisticUserMsg._id)
+              );
+              setInputText((current) => (current.trim() ? current : textToSend));
+            }
 
             if (err.discardedEmptyConversation) {
               setActiveConversationId(null);
@@ -284,6 +321,7 @@ export function ChatWorkspacePage({
       }
       setIsStreaming(false);
       setRemoteTyping(false);
+      setRetryStatusText(null);
     }
   };
 
@@ -291,6 +329,7 @@ export function ChatWorkspacePage({
     if (isStreaming || messageId.startsWith('temp-')) return;
     setErrorBanner(null);
     setLastFailedPrompt(null);
+    setRetryStatusText(null);
     setIsStreaming(true);
     setStreamingText('');
 
@@ -302,12 +341,21 @@ export function ChatWorkspacePage({
         `/api/messages/${messageId}/regenerate`,
         {},
         {
+          onStatus: (data) => {
+            if (data.state === 'retrying') {
+              setRetryStatusText(
+                data.message || 'AI service is busy. Retrying automatically...'
+              );
+            }
+          },
           onChunk: (chunk) => {
+            setRetryStatusText(null);
             setStreamingText((prev) => prev + chunk);
           },
           onDone: (data) => {
             setIsStreaming(false);
             setRemoteTyping(false);
+            setRetryStatusText(null);
             setStreamingText('');
             setMessages((prev) =>
               prev.map((m) => (m._id === messageId ? data.assistantMessage : m))
@@ -317,11 +365,11 @@ export function ChatWorkspacePage({
           onError: (err) => {
             setIsStreaming(false);
             setRemoteTyping(false);
+            setRetryStatusText(null);
             setStreamingText('');
             if (err.code !== 'ABORTED') {
-              const codeTag = err.code ? ` [${err.code}]` : '';
               setErrorBanner(
-                `${err.error || 'Failed to regenerate response.'}${codeTag}`
+                err.error || 'Unable to regenerate the AI response right now.'
               );
             }
           },
@@ -334,6 +382,7 @@ export function ChatWorkspacePage({
       }
       setIsStreaming(false);
       setRemoteTyping(false);
+      setRetryStatusText(null);
     }
   };
 
@@ -927,22 +976,29 @@ export function ChatWorkspacePage({
                         fontSize={fontSize}
                       />
                     ) : (
-                      <div className="flex items-center gap-1.5 py-1.5">
-                        <motion.span
-                          animate={{ opacity: [0.3, 1, 0.3] }}
-                          transition={{ duration: 1, repeat: Infinity, delay: 0 }}
-                          className="w-2 h-2 rounded-full bg-violet-400"
-                        />
-                        <motion.span
-                          animate={{ opacity: [0.3, 1, 0.3] }}
-                          transition={{ duration: 1, repeat: Infinity, delay: 0.2 }}
-                          className="w-2 h-2 rounded-full bg-violet-400"
-                        />
-                        <motion.span
-                          animate={{ opacity: [0.3, 1, 0.3] }}
-                          transition={{ duration: 1, repeat: Infinity, delay: 0.4 }}
-                          className="w-2 h-2 rounded-full bg-violet-400"
-                        />
+                      <div className="flex items-center gap-2 py-1.5">
+                        <div className="flex items-center gap-1.5">
+                          <motion.span
+                            animate={{ opacity: [0.3, 1, 0.3] }}
+                            transition={{ duration: 1, repeat: Infinity, delay: 0 }}
+                            className="w-2 h-2 rounded-full bg-violet-400"
+                          />
+                          <motion.span
+                            animate={{ opacity: [0.3, 1, 0.3] }}
+                            transition={{ duration: 1, repeat: Infinity, delay: 0.2 }}
+                            className="w-2 h-2 rounded-full bg-violet-400"
+                          />
+                          <motion.span
+                            animate={{ opacity: [0.3, 1, 0.3] }}
+                            transition={{ duration: 1, repeat: Infinity, delay: 0.4 }}
+                            className="w-2 h-2 rounded-full bg-violet-400"
+                          />
+                        </div>
+                        {retryStatusText && (
+                          <span className="text-xs text-slate-500 dark:text-violet-200/75">
+                            {retryStatusText}
+                          </span>
+                        )}
                       </div>
                     )}
                   </div>

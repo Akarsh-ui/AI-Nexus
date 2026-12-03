@@ -22,6 +22,34 @@ function writeSseEvent(res: Response, event: string, data: unknown): void {
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
+function attachClientDisconnectAbort(res: Response): {
+  controller: AbortController;
+  markServerEnded: () => void;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  let serverEnded = false;
+
+  const onClose = () => {
+    if (!serverEnded && !res.writableEnded) {
+      controller.abort(new Error('Client disconnected'));
+    }
+  };
+
+  res.on('close', onClose);
+
+  return {
+    controller,
+    markServerEnded: () => {
+      serverEnded = true;
+    },
+    cleanup: () => {
+      serverEnded = true;
+      res.off('close', onClose);
+    },
+  };
+}
+
 export async function sendChatMessage(
   req: AuthenticatedRequest,
   res: Response
@@ -35,7 +63,7 @@ export async function sendChatMessage(
   if (!isAIConfigured()) {
     res.status(503).json({
       error:
-        'Gemini AI is not configured. Please set GEMINI_API_KEY in your environment variables or Secrets panel.',
+        'AI service is not configured yet. Please configure GEMINI_API_KEY on the server.',
       code: 'MISSING_GEMINI_API_KEY',
     });
     return;
@@ -94,6 +122,7 @@ export async function sendChatMessage(
   res.flushHeaders?.();
 
   const convIdStr = conversation._id;
+  const disconnectGuard = attachClientDisconnectAbort(res);
 
   writeSseEvent(res, 'init', {
     conversationId: convIdStr,
@@ -108,10 +137,12 @@ export async function sendChatMessage(
   });
 
   const keepaliveTimer = setInterval(() => {
-    if (!res.writableEnded) {
+    if (!res.writableEnded && !res.destroyed) {
       res.write(': keepalive\n\n');
     }
   }, 4000);
+
+  let partialAssistantText = '';
 
   try {
     const topicCheck = await validateTopicForChatbot(
@@ -127,6 +158,7 @@ export async function sendChatMessage(
     if (!topicCheck.isRelevant) {
       isOutOfScope = true;
       assistantText = bot.outOfScopeResponse;
+      partialAssistantText = assistantText;
       writeSseEvent(res, 'chunk', { text: assistantText });
       emitToUser(userId, 'chat:chunk', {
         conversationId: convIdStr,
@@ -138,11 +170,23 @@ export async function sendChatMessage(
         historySnapshot,
         message,
         (chunkText) => {
+          partialAssistantText += chunkText;
           writeSseEvent(res, 'chunk', { text: chunkText });
           emitToUser(userId, 'chat:chunk', {
             conversationId: convIdStr,
             text: chunkText,
           });
+        },
+        {
+          signal: disconnectGuard.controller.signal,
+          onRetry: ({ attempt, maxAttempts }) => {
+            writeSseEvent(res, 'status', {
+              state: 'retrying',
+              attempt,
+              maxAttempts,
+              message: `AI service is busy. Retrying automatically (${attempt}/${maxAttempts})...`,
+            });
+          },
         }
       );
       if (assistantText.toLowerCase().includes('outside my specialization')) {
@@ -150,6 +194,14 @@ export async function sendChatMessage(
       }
     }
 
+    if (disconnectGuard.controller.signal.aborted) {
+      if (createdFreshConversation) {
+        await db.deleteConversation(convIdStr, userId).catch(() => false);
+      }
+      return;
+    }
+
+    // Persist once, only after complete response succeeds — prevents duplicate user/assistant records
     const { userMessage, assistantMessage } = await db.appendMessages(
       convIdStr,
       userId,
@@ -187,9 +239,17 @@ export async function sendChatMessage(
       title: nextTitle,
     });
   } catch (err) {
-    // Do not persist failed AI attempts or leave empty ghost conversations
+    // Do not persist failed/incomplete AI attempts or leave empty ghost conversations
     if (createdFreshConversation) {
       await db.deleteConversation(convIdStr, userId).catch(() => false);
+    }
+
+    const isAborted =
+      disconnectGuard.controller.signal.aborted ||
+      (err instanceof GeminiServiceError && err.code === 'ABORTED');
+
+    if (isAborted) {
+      return;
     }
 
     const messageText =
@@ -198,33 +258,45 @@ export async function sendChatMessage(
         : 'Unable to reach the AI assistant right now. Please try again shortly.';
     const errorCode = err instanceof GeminiServiceError ? err.code : 'INTERNAL';
     const httpStatus = err instanceof GeminiServiceError ? err.status : 500;
-    const geminiStatus = err instanceof GeminiServiceError ? err.geminiStatus : undefined;
-    const failedModel = err instanceof GeminiServiceError ? err.model : undefined;
+    const geminiStatus =
+      err instanceof GeminiServiceError ? err.geminiStatus : undefined;
+    const failedModel =
+      err instanceof GeminiServiceError ? err.model : undefined;
+    const alreadyStreamed =
+      err instanceof GeminiServiceError && Boolean(err.alreadyStreamed);
     const isExpectedTransient =
-      httpStatus === 503 || httpStatus === 429 || httpStatus === 500 || httpStatus === 504;
+      httpStatus === 503 ||
+      httpStatus === 429 ||
+      httpStatus === 500 ||
+      httpStatus === 502 ||
+      httpStatus === 504;
 
     const logFn = isExpectedTransient ? console.warn : console.error;
     logFn(
-      `[AI Nexus Chat] Handled chat failure bot=${chatbotId} conv=${convIdStr} httpStatus=${httpStatus} code=${errorCode} geminiStatus=${geminiStatus ?? 'none'} model=${failedModel ?? 'unknown'}: ${messageText}`
+      `[AI Nexus Chat] Handled chat failure bot=${chatbotId} conv=${convIdStr} httpStatus=${httpStatus} code=${errorCode} geminiStatus=${geminiStatus ?? 'none'} model=${failedModel ?? 'unknown'} alreadyStreamed=${alreadyStreamed}: ${messageText}`
     );
 
     writeSseEvent(res, 'error', {
       error: messageText,
       code: errorCode,
       httpStatus,
-      geminiStatus,
-      model: failedModel,
+      alreadyStreamed,
+      partialContent: alreadyStreamed ? partialAssistantText : undefined,
       conversationId: createdFreshConversation ? null : convIdStr,
       discardedEmptyConversation: createdFreshConversation,
     });
   } finally {
     clearInterval(keepaliveTimer);
+    disconnectGuard.markServerEnded();
+    disconnectGuard.cleanup();
     emitToUser(userId, 'chat:typing', {
       conversationId: convIdStr,
       chatbotId,
       isTyping: false,
     });
-    res.end();
+    if (!res.writableEnded) {
+      res.end();
+    }
   }
 }
 
@@ -262,7 +334,7 @@ export async function regenerateMessage(
   if (!isAIConfigured()) {
     res.status(503).json({
       error:
-        'Gemini AI is not configured. Please set GEMINI_API_KEY in your environment variables or Secrets panel.',
+        'AI service is not configured yet. Please configure GEMINI_API_KEY on the server.',
       code: 'MISSING_GEMINI_API_KEY',
     });
     return;
@@ -303,11 +375,15 @@ export async function regenerateMessage(
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
 
+  const disconnectGuard = attachClientDisconnectAbort(res);
+
   const keepaliveTimer = setInterval(() => {
     if (!res.writableEnded && !res.destroyed) {
       res.write(': keepalive\n\n');
     }
   }, 4000);
+
+  let partialAssistantText = '';
 
   try {
     const topicCheck = await validateTopicForChatbot(
@@ -323,6 +399,7 @@ export async function regenerateMessage(
     if (!topicCheck.isRelevant) {
       isOutOfScope = true;
       regeneratedText = bot.outOfScopeResponse;
+      partialAssistantText = regeneratedText;
       writeSseEvent(res, 'chunk', { text: regeneratedText });
     } else {
       regeneratedText = await streamChatbotResponse(
@@ -330,12 +407,28 @@ export async function regenerateMessage(
         priorHistory,
         precedingUserMsg.content,
         (chunkText) => {
+          partialAssistantText += chunkText;
           writeSseEvent(res, 'chunk', { text: chunkText });
+        },
+        {
+          signal: disconnectGuard.controller.signal,
+          onRetry: ({ attempt, maxAttempts }) => {
+            writeSseEvent(res, 'status', {
+              state: 'retrying',
+              attempt,
+              maxAttempts,
+              message: `AI service is busy. Retrying automatically (${attempt}/${maxAttempts})...`,
+            });
+          },
         }
       );
       if (regeneratedText.toLowerCase().includes('outside my specialization')) {
         isOutOfScope = true;
       }
+    }
+
+    if (disconnectGuard.controller.signal.aborted) {
+      return;
     }
 
     const updatedMsg = await db.replaceAssistantMessage(
@@ -352,30 +445,48 @@ export async function regenerateMessage(
       isOutOfScope,
     });
   } catch (err) {
+    const isAborted =
+      disconnectGuard.controller.signal.aborted ||
+      (err instanceof GeminiServiceError && err.code === 'ABORTED');
+
+    if (isAborted) {
+      return;
+    }
+
     const messageText =
       err instanceof GeminiServiceError
         ? err.message
         : 'Unable to regenerate the AI response right now. Please try again shortly.';
     const errorCode = err instanceof GeminiServiceError ? err.code : 'INTERNAL';
     const httpStatus = err instanceof GeminiServiceError ? err.status : 500;
-    const geminiStatus = err instanceof GeminiServiceError ? err.geminiStatus : undefined;
-    const failedModel = err instanceof GeminiServiceError ? err.model : undefined;
+    const geminiStatus =
+      err instanceof GeminiServiceError ? err.geminiStatus : undefined;
+    const failedModel =
+      err instanceof GeminiServiceError ? err.model : undefined;
+    const alreadyStreamed =
+      err instanceof GeminiServiceError && Boolean(err.alreadyStreamed);
     const isExpectedTransient =
-      httpStatus === 503 || httpStatus === 429 || httpStatus === 500 || httpStatus === 504;
+      httpStatus === 503 ||
+      httpStatus === 429 ||
+      httpStatus === 500 ||
+      httpStatus === 502 ||
+      httpStatus === 504;
 
     const logFn = isExpectedTransient ? console.warn : console.error;
     logFn(
-      `[AI Nexus Chat] Handled regenerate failure msg=${id} conv=${conversation._id} httpStatus=${httpStatus} code=${errorCode} geminiStatus=${geminiStatus ?? 'none'} model=${failedModel ?? 'unknown'}: ${messageText}`
+      `[AI Nexus Chat] Handled regenerate failure msg=${id} conv=${conversation._id} httpStatus=${httpStatus} code=${errorCode} geminiStatus=${geminiStatus ?? 'none'} model=${failedModel ?? 'unknown'} alreadyStreamed=${alreadyStreamed}: ${messageText}`
     );
     writeSseEvent(res, 'error', {
       error: messageText,
       code: errorCode,
       httpStatus,
-      geminiStatus,
-      model: failedModel,
+      alreadyStreamed,
+      partialContent: alreadyStreamed ? partialAssistantText : undefined,
     });
   } finally {
     clearInterval(keepaliveTimer);
+    disconnectGuard.markServerEnded();
+    disconnectGuard.cleanup();
     if (!res.writableEnded) {
       res.end();
     }

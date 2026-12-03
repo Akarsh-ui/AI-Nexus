@@ -3,6 +3,7 @@ import { env } from '../../config/env.ts';
 import type {
   ChatHistoryItem,
   IAIProvider,
+  StreamReplyOptions,
   TopicValidationResult,
 } from './AIProvider.ts';
 import { runGeminiStreamReply, runGeminiTopicValidation } from './geminiCore.ts';
@@ -39,7 +40,8 @@ export class DevStudioAIProvider implements IAIProvider {
     chatbotId: ChatbotId,
     history: ChatHistoryItem[],
     userMessage: string,
-    onChunk: (chunkText: string) => void
+    onChunk: (chunkText: string) => void,
+    options?: StreamReplyOptions
   ): Promise<string> {
     return runGeminiStreamReply(
       env.geminiApiKey,
@@ -48,7 +50,8 @@ export class DevStudioAIProvider implements IAIProvider {
       history,
       userMessage,
       onChunk,
-      [env.geminiModel, ...env.geminiFallbackModels]
+      [env.geminiModel, ...env.geminiFallbackModels],
+      options
     );
   }
 }

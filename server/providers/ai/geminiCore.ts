@@ -1,7 +1,12 @@
 import { GoogleGenAI, ThinkingLevel, type Content } from '@google/genai';
 import { CHATBOTS, type ChatbotId } from '../../config/chatbots.ts';
 import { env } from '../../config/env.ts';
-import type { ChatHistoryItem, TopicValidationResult } from './AIProvider.ts';
+import type {
+  ChatHistoryItem,
+  RetryStatusInfo,
+  StreamReplyOptions,
+  TopicValidationResult,
+} from './AIProvider.ts';
 
 export const DEFAULT_PRIMARY_CHAT_MODEL = 'gemini-4-hydrogen';
 export const DEFAULT_FALLBACK_CHAT_MODELS = [
@@ -9,8 +14,10 @@ export const DEFAULT_FALLBACK_CHAT_MODELS = [
   'gemini-3.1-flash-lite',
 ] as const;
 
-const MAX_RETRY_ATTEMPTS = 3; // 1 initial attempt + up to 2 retries
-const BASE_BACKOFF_MS = 1000;
+export const MAX_RETRY_ATTEMPTS = 4; // 1 initial attempt + up to 3 automatic retries
+export const BASE_BACKOFF_MS = 1000; // 1s -> 2s -> 4s
+export const MAX_RETRY_DELAY_MS = 10_000;
+export const MAX_JITTER_MS = 350;
 const FIRST_BYTE_TIMEOUT_MS = 25_000;
 const OVERLOAD_COOLDOWN_MS = 45_000;
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
@@ -69,10 +76,19 @@ export class AIServiceError extends Error {
   }
 }
 
-interface ParsedErrorDetails {
+export interface ParsedErrorDetails {
   httpStatus?: number;
   geminiStatus?: string;
+  networkCode?: string;
+  retryAfterMs?: number;
   message: string;
+}
+
+export interface RetryExecutionDeps {
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  random?: () => number;
+  onRetry?: (info: RetryStatusInfo) => void;
+  signal?: AbortSignal;
 }
 
 const PROMPT_INJECTION_PATTERNS: RegExp[] = [
@@ -84,8 +100,37 @@ const PROMPT_INJECTION_PATTERNS: RegExp[] = [
   /pretend you are (?:not |no longer )/i,
 ];
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function createAbortError(message = 'Request was cancelled.'): AIServiceError {
+  return new AIServiceError(message, 499, 'ABORTED', 'CANCELLED');
+}
+
+export function isAbortLikeError(err: unknown): boolean {
+  if (err instanceof AIServiceError && err.code === 'ABORTED') return true;
+  if (err instanceof Error && err.name === 'AbortError') return true;
+  return false;
+}
+
+export function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+  if (ms <= 0) {
+    return Promise.resolve();
+  }
+
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function sanitizeForLog(text: string): string {
@@ -99,7 +144,7 @@ function sanitizeForLog(text: string): string {
 function unwrapJsonErrorPayload(
   raw: string,
   depth = 0
-): { code?: number; status?: string; message?: string } | null {
+): { code?: number; status?: string; message?: string; retryDelay?: string } | null {
   if (depth > 3 || !raw) return null;
   const jsonStart = raw.indexOf('{');
   if (jsonStart === -1) return null;
@@ -110,14 +155,20 @@ function unwrapJsonErrorPayload(
         code?: number;
         status?: string;
         message?: string;
+        details?: Array<{ retryDelay?: string }>;
       };
       code?: number;
       status?: string;
       message?: string;
+      details?: Array<{ retryDelay?: string }>;
     };
 
     const inner = parsed?.error || parsed;
     if (!inner || typeof inner !== 'object') return null;
+
+    const retryDelayFromDetails = Array.isArray(inner.details)
+      ? inner.details.find((d) => typeof d?.retryDelay === 'string')?.retryDelay
+      : undefined;
 
     if (typeof inner.message === 'string' && inner.message.includes('{')) {
       const deeper = unwrapJsonErrorPayload(inner.message, depth + 1);
@@ -126,6 +177,7 @@ function unwrapJsonErrorPayload(
           code: deeper.code ?? (typeof inner.code === 'number' ? inner.code : undefined),
           status: deeper.status ?? inner.status,
           message: deeper.message ?? inner.message,
+          retryDelay: deeper.retryDelay ?? retryDelayFromDetails,
         };
       }
     }
@@ -134,10 +186,94 @@ function unwrapJsonErrorPayload(
       code: typeof inner.code === 'number' ? inner.code : undefined,
       status: typeof inner.status === 'string' ? inner.status : undefined,
       message: typeof inner.message === 'string' ? inner.message : undefined,
+      retryDelay: retryDelayFromDetails,
     };
   } catch {
     return null;
   }
+}
+
+function parseRetryAfterHeaderValue(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+    return Math.ceil(raw * 1000);
+  }
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.ceil(seconds * 1000);
+    }
+  }
+
+  const parsedDate = Date.parse(trimmed);
+  if (!Number.isNaN(parsedDate)) {
+    return Math.max(0, parsedDate - Date.now());
+  }
+
+  return undefined;
+}
+
+function readRetryAfterHeader(err: unknown): number | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const obj = err as {
+    headers?: { get?: (key: string) => string | null } & Record<string, unknown>;
+    response?: {
+      headers?: { get?: (key: string) => string | null } & Record<string, unknown>;
+    };
+  };
+
+  const candidates = [obj.headers, obj.response?.headers];
+  for (const h of candidates) {
+    if (!h) continue;
+    if (typeof h.get === 'function') {
+      const val = h.get('retry-after') ?? h.get('Retry-After');
+      const parsed = parseRetryAfterHeaderValue(val);
+      if (parsed !== undefined) return parsed;
+    }
+    const raw = h['retry-after'] ?? h['Retry-After'];
+    const parsed = parseRetryAfterHeaderValue(raw);
+    if (parsed !== undefined) return parsed;
+  }
+  return undefined;
+}
+
+function parseDurationStringMs(raw?: string): number | undefined {
+  if (!raw) return undefined;
+  const msMatch = raw.match(/(\d+(?:\.\d+)?)\s*ms/i);
+  if (msMatch) return Math.ceil(Number(msMatch[1]));
+  const secMatch = raw.match(/(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?/i);
+  if (secMatch) return Math.ceil(Number(secMatch[1]) * 1000);
+  return undefined;
+}
+
+export function extractRetryAfterMs(
+  err: unknown,
+  messageText?: string,
+  rpcRetryDelay?: string
+): number | undefined {
+  const fromHeader = readRetryAfterHeader(err);
+  if (fromHeader !== undefined) return fromHeader;
+
+  const fromRpc = parseDurationStringMs(rpcRetryDelay);
+  if (fromRpc !== undefined) return fromRpc;
+
+  if (messageText) {
+    const match = messageText.match(
+      /(?:retry[\s_-]*after|retry in|try again in|retryDelay["']?\s*:\s*["']?)\s*(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|seconds?)?/i
+    );
+    if (match) {
+      const value = Number(match[1]);
+      if (Number.isFinite(value) && value >= 0) {
+        const unit = (match[2] || 's').toLowerCase();
+        return unit.startsWith('ms') ? Math.ceil(value) : Math.ceil(value * 1000);
+      }
+    }
+  }
+
+  return undefined;
 }
 
 export function extractErrorDetails(err: unknown): ParsedErrorDetails {
@@ -145,11 +281,19 @@ export function extractErrorDetails(err: unknown): ParsedErrorDetails {
     return {
       httpStatus: err.status,
       geminiStatus: err.geminiStatus || err.code,
+      retryAfterMs: readRetryAfterHeader(err),
       message: err.message,
     };
   }
 
-  const errObj = err as { status?: number; message?: string; code?: number } | null;
+  const errObj = err as {
+    status?: number;
+    statusCode?: number;
+    message?: string;
+    code?: number | string;
+    cause?: { code?: string; message?: string };
+  } | null;
+
   const rawMessage =
     err instanceof Error
       ? err.message
@@ -162,37 +306,83 @@ export function extractErrorDetails(err: unknown): ParsedErrorDetails {
   let httpStatus =
     typeof errObj?.status === 'number'
       ? errObj.status
-      : typeof errObj?.code === 'number'
-        ? errObj.code
+      : typeof errObj?.statusCode === 'number'
+        ? errObj.statusCode
+        : typeof errObj?.code === 'number'
+          ? errObj.code
+          : undefined;
+
+  const networkCode =
+    typeof errObj?.code === 'string'
+      ? errObj.code
+      : typeof errObj?.cause?.code === 'string'
+        ? errObj.cause.code
         : undefined;
+
   let geminiStatus: string | undefined;
   let cleanMessage = rawMessage;
+  let rpcRetryDelay: string | undefined;
 
   const unwrapped = unwrapJsonErrorPayload(rawMessage);
   if (unwrapped) {
     if (typeof unwrapped.code === 'number') httpStatus = unwrapped.code;
     if (unwrapped.status) geminiStatus = unwrapped.status;
     if (unwrapped.message) cleanMessage = unwrapped.message;
+    if (unwrapped.retryDelay) rpcRetryDelay = unwrapped.retryDelay;
   }
+
+  if (!httpStatus) {
+    const statusMatch = cleanMessage.match(/\b(400|401|403|404|408|422|429|500|502|503|504)\b/);
+    if (statusMatch) {
+      httpStatus = Number(statusMatch[1]);
+    }
+  }
+
+  const sanitized = sanitizeForLog(
+    errObj?.cause?.message && !cleanMessage.includes(errObj.cause.message)
+      ? `${cleanMessage} (${errObj.cause.message})`
+      : cleanMessage
+  );
+
+  const retryAfterMs = extractRetryAfterMs(err, sanitized, rpcRetryDelay);
 
   return {
     httpStatus,
     geminiStatus,
-    message: sanitizeForLog(cleanMessage),
+    networkCode,
+    retryAfterMs,
+    message: sanitized,
   };
 }
 
+function isUnsupportedLocationMessage(upperText: string): boolean {
+  return (
+    upperText.includes('USER LOCATION IS NOT SUPPORTED') ||
+    upperText.includes('LOCATION IS NOT SUPPORTED') ||
+    upperText.includes('COUNTRY, REGION, OR TERRITORY NOT SUPPORTED') ||
+    upperText.includes('UNSUPPORTED_LOCATION')
+  );
+}
+
 function isNonRetryableError(details: ParsedErrorDetails): boolean {
-  if (details.httpStatus && [400, 401, 403, 404].includes(details.httpStatus)) {
+  if (
+    details.httpStatus &&
+    [400, 401, 403, 404, 422, 499].includes(details.httpStatus)
+  ) {
     return true;
   }
-  const upper = `${details.geminiStatus || ''} ${details.message}`.toUpperCase();
+  const upper =
+    `${details.geminiStatus || ''} ${details.networkCode || ''} ${details.message}`.toUpperCase();
   return (
+    upper.includes('ABORTED') ||
     upper.includes('API_KEY_INVALID') ||
+    upper.includes('API KEY NOT VALID') ||
     upper.includes('UNAUTHENTICATED') ||
     upper.includes('PERMISSION_DENIED') ||
     upper.includes('INVALID_ARGUMENT') ||
-    upper.includes('NOT_FOUND')
+    upper.includes('NOT_FOUND') ||
+    upper.includes('MISSING_GEMINI_API_KEY') ||
+    isUnsupportedLocationMessage(upper)
   );
 }
 
@@ -204,25 +394,58 @@ export function isTemporaryError(details: ParsedErrorDetails): boolean {
     details.httpStatus === 429 ||
     details.httpStatus === 500 ||
     details.httpStatus === 502 ||
-    details.httpStatus === 504
+    details.httpStatus === 504 ||
+    details.httpStatus === 408
   ) {
     return true;
   }
 
-  const upper = `${details.geminiStatus || ''} ${details.message}`.toUpperCase();
+  const upper =
+    `${details.geminiStatus || ''} ${details.networkCode || ''} ${details.message}`.toUpperCase();
   return (
     upper.includes('UNAVAILABLE') ||
     upper.includes('HIGH DEMAND') ||
     upper.includes('OVERLOADED') ||
     upper.includes('RESOURCE_EXHAUSTED') ||
+    upper.includes('TOO MANY REQUESTS') ||
     upper.includes('INTERNAL') ||
+    upper.includes('BAD_GATEWAY') ||
+    upper.includes('BAD GATEWAY') ||
     upper.includes('DEADLINE_EXCEEDED') ||
+    upper.includes('GATEWAY TIMEOUT') ||
+    upper.includes('REQUEST TIMEOUT') ||
     upper.includes('ECONNRESET') ||
+    upper.includes('ECONNREFUSED') ||
+    upper.includes('ECONNABORTED') ||
     upper.includes('ETIMEDOUT') ||
+    upper.includes('EPIPE') ||
+    upper.includes('ENOTFOUND') ||
     upper.includes('EAI_AGAIN') ||
+    upper.includes('ENETUNREACH') ||
+    upper.includes('EHOSTUNREACH') ||
     upper.includes('UND_ERR_SOCKET') ||
-    upper.includes('FETCH FAILED')
+    upper.includes('UND_ERR_CONNECT_TIMEOUT') ||
+    upper.includes('UND_ERR_HEADERS_TIMEOUT') ||
+    upper.includes('UND_ERR_BODY_TIMEOUT') ||
+    upper.includes('SOCKET HANG UP') ||
+    upper.includes('FETCH FAILED') ||
+    upper.includes('NETWORK ERROR')
   );
+}
+
+export function computeRetryDelayMs(
+  retryNumber: number,
+  retryAfterMs?: number,
+  randomFn: () => number = Math.random
+): number {
+  const expBase = BASE_BACKOFF_MS * Math.pow(2, Math.max(0, retryNumber - 1));
+  const jitter = Math.floor(Math.max(0, Math.min(1, randomFn())) * MAX_JITTER_MS);
+  const expWithJitter = expBase + jitter;
+  const target =
+    retryAfterMs !== undefined && retryAfterMs > 0
+      ? Math.max(expWithJitter, retryAfterMs)
+      : expWithJitter;
+  return Math.min(MAX_RETRY_DELAY_MS, target);
 }
 
 function createGenAIClient(apiKey: string, missingMessage: string): GoogleGenAI {
@@ -247,14 +470,15 @@ function createGenAIClient(apiKey: string, missingMessage: string): GoogleGenAI 
 
 export function normalizeGeminiError(err: unknown, model?: string): AIServiceError {
   if (err instanceof AIServiceError) return err;
+  if (isAbortLikeError(err)) return createAbortError();
 
   const details = extractErrorDetails(err);
-  const upper = `${details.geminiStatus || ''} ${details.message}`.toUpperCase();
-  const modelNote = model ? ` (${model})` : '';
+  const upper =
+    `${details.geminiStatus || ''} ${details.networkCode || ''} ${details.message}`.toUpperCase();
 
   if (upper.includes('API_KEY_INVALID') || upper.includes('API KEY NOT VALID')) {
     return new AIServiceError(
-      'The configured Gemini API key is invalid. Please verify GEMINI_API_KEY in your environment or Secrets panel.',
+      'The AI service configuration could not be authenticated. Please check the configured Gemini API key.',
       400,
       'API_KEY_INVALID',
       details.geminiStatus || 'INVALID_ARGUMENT',
@@ -262,9 +486,19 @@ export function normalizeGeminiError(err: unknown, model?: string): AIServiceErr
     );
   }
 
+  if (isUnsupportedLocationMessage(upper)) {
+    return new AIServiceError(
+      'This AI model is not available from the current server region configuration. Please verify deployment region or model availability.',
+      400,
+      'UNSUPPORTED_LOCATION',
+      details.geminiStatus || 'INVALID_ARGUMENT',
+      model
+    );
+  }
+
   if (details.httpStatus === 400 || upper.includes('INVALID_ARGUMENT')) {
     return new AIServiceError(
-      `The AI model rejected the request parameters${modelNote}: ${details.message.slice(0, 160)}`,
+      'The AI assistant could not process those request parameters. Please rephrase your message and try again.',
       400,
       'INVALID_ARGUMENT',
       details.geminiStatus || 'INVALID_ARGUMENT',
@@ -274,7 +508,7 @@ export function normalizeGeminiError(err: unknown, model?: string): AIServiceErr
 
   if (details.httpStatus === 401 || upper.includes('UNAUTHENTICATED')) {
     return new AIServiceError(
-      'Gemini API authentication failed (401 UNAUTHENTICATED). Please check your GEMINI_API_KEY.',
+      'AI service authentication failed. Please verify the configured Gemini API credentials.',
       401,
       'UNAUTHENTICATED',
       details.geminiStatus || 'UNAUTHENTICATED',
@@ -284,7 +518,7 @@ export function normalizeGeminiError(err: unknown, model?: string): AIServiceErr
 
   if (details.httpStatus === 403 || upper.includes('PERMISSION_DENIED')) {
     return new AIServiceError(
-      'Gemini API access was denied (403 PERMISSION_DENIED). Please check your GEMINI_API_KEY permissions and API enablement.',
+      'AI service access was denied. Please check your Gemini API permissions and billing status.',
       403,
       'PERMISSION_DENIED',
       details.geminiStatus || 'PERMISSION_DENIED',
@@ -294,7 +528,7 @@ export function normalizeGeminiError(err: unknown, model?: string): AIServiceErr
 
   if (details.httpStatus === 404 || upper.includes('NOT_FOUND')) {
     return new AIServiceError(
-      `The requested AI model${modelNote} was not found or is not available for the configured API.`,
+      'The configured AI model is currently unsupported or unavailable.',
       404,
       'NOT_FOUND',
       details.geminiStatus || 'NOT_FOUND',
@@ -304,7 +538,7 @@ export function normalizeGeminiError(err: unknown, model?: string): AIServiceErr
 
   if (details.httpStatus === 429 || upper.includes('RESOURCE_EXHAUSTED')) {
     return new AIServiceError(
-      'The Gemini API quota or rate limit was exceeded (429 RESOURCE_EXHAUSTED). Please wait a moment and try again.',
+      'The AI service is currently at capacity. Please wait a brief moment and try again.',
       429,
       'RESOURCE_EXHAUSTED',
       details.geminiStatus || 'RESOURCE_EXHAUSTED',
@@ -315,10 +549,11 @@ export function normalizeGeminiError(err: unknown, model?: string): AIServiceErr
   if (
     details.httpStatus === 503 ||
     upper.includes('UNAVAILABLE') ||
-    upper.includes('HIGH DEMAND')
+    upper.includes('HIGH DEMAND') ||
+    upper.includes('OVERLOADED')
   ) {
     return new AIServiceError(
-      `The Gemini model${modelNote} is temporarily overloaded (503 UNAVAILABLE). Please try sending your message again in a few moments.`,
+      'The AI assistant is experiencing temporary high demand. Automatic retries were unsuccessful—please try again in a moment.',
       503,
       'UNAVAILABLE',
       details.geminiStatus || 'UNAVAILABLE',
@@ -328,7 +563,7 @@ export function normalizeGeminiError(err: unknown, model?: string): AIServiceErr
 
   if (details.httpStatus === 500 || upper.includes('INTERNAL')) {
     return new AIServiceError(
-      `The Gemini service encountered a temporary internal error (500 INTERNAL)${modelNote}. Please try again shortly.`,
+      'The AI service encountered a temporary internal issue. Please try sending your message again.',
       500,
       'INTERNAL',
       details.geminiStatus || 'INTERNAL',
@@ -336,9 +571,14 @@ export function normalizeGeminiError(err: unknown, model?: string): AIServiceErr
     );
   }
 
-  if (details.httpStatus === 504 || upper.includes('ETIMEDOUT') || upper.includes('DEADLINE_EXCEEDED')) {
+  if (
+    details.httpStatus === 504 ||
+    upper.includes('ETIMEDOUT') ||
+    upper.includes('DEADLINE_EXCEEDED') ||
+    upper.includes('GATEWAY TIMEOUT')
+  ) {
     return new AIServiceError(
-      `The Gemini request timed out while waiting for a response${modelNote}. Please try again.`,
+      'The AI assistant took too long to respond. Please try sending your message again.',
       504,
       'UPSTREAM_TIMEOUT',
       details.geminiStatus || 'DEADLINE_EXCEEDED',
@@ -346,8 +586,18 @@ export function normalizeGeminiError(err: unknown, model?: string): AIServiceErr
     );
   }
 
+  if (details.httpStatus === 502 || upper.includes('BAD_GATEWAY') || upper.includes('BAD GATEWAY')) {
+    return new AIServiceError(
+      'A temporary gateway issue interrupted the AI connection. Please try again in a moment.',
+      502,
+      'BAD_GATEWAY',
+      details.geminiStatus || 'BAD_GATEWAY',
+      model
+    );
+  }
+
   return new AIServiceError(
-    'Unable to complete the AI request due to an unexpected upstream error. Please try again shortly.',
+    'Unable to reach the AI assistant due to a temporary connection issue. Please try again shortly.',
     details.httpStatus && details.httpStatus >= 400 ? details.httpStatus : 502,
     details.geminiStatus || 'UPSTREAM_ERROR',
     details.geminiStatus,
@@ -396,20 +646,35 @@ function orderModelsByAvailability(preferredModels: string[]): string[] {
 function raceWithTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
-  label: string
+  label: string,
+  signal?: AbortSignal
 ): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
       reject(new Error(`ETIMEDOUT: ${label} timed out after ${timeoutMs}ms`));
     }, timeoutMs);
+
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     promise.then(
       (val) => {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
         resolve(val);
       },
       (err) => {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
         reject(err);
       }
     );
@@ -420,17 +685,26 @@ export async function executeWithRetryAndFallback<T>(
   operation: string,
   chatbotId: ChatbotId,
   preferredModels: string[],
-  fn: (model: string) => Promise<T>
+  fn: (model: string) => Promise<T>,
+  deps: RetryExecutionDeps = {}
 ): Promise<T> {
-  const orderedModels = orderModelsByAvailability(
-    getConfiguredModelChain(preferredModels)
-  );
+  const sleep = deps.sleep || sleepWithAbort;
+  const randomFn = deps.random || Math.random;
+  const signal = deps.signal;
+
+  const configuredChain = getConfiguredModelChain(preferredModels);
+  const orderedModels = orderModelsByAvailability(configuredChain);
+
   let primaryError: AIServiceError | null = null;
   let lastNormalizedError: AIServiceError | null = null;
   let modelIdx = 0;
   let sameModelAttempts = 0;
 
   for (let totalAttempt = 1; totalAttempt <= MAX_RETRY_ATTEMPTS; totalAttempt++) {
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+
     const model = orderedModels[modelIdx];
     sameModelAttempts += 1;
     const startedAt = Date.now();
@@ -439,13 +713,17 @@ export async function executeWithRetryAndFallback<T>(
       const result = await fn(model);
       modelCooldownUntil.delete(model);
       dailyExhaustedUntil.delete(model);
-      if (totalAttempt > 1 || model !== preferredModels[0]) {
+      if (totalAttempt > 1 || model !== configuredChain[0]) {
         console.log(
           `[AI Nexus AI] Recovered (${operation}) bot=${chatbotId} model=${model} attempt=${totalAttempt}/${MAX_RETRY_ATTEMPTS} durationMs=${Date.now() - startedAt}`
         );
       }
       return result;
     } catch (err) {
+      if (signal?.aborted || isAbortLikeError(err)) {
+        throw createAbortError();
+      }
+
       if (err instanceof AIServiceError && err.alreadyStreamed) {
         throw err;
       }
@@ -457,7 +735,7 @@ export async function executeWithRetryAndFallback<T>(
       if (modelIdx === 0 && !primaryError) primaryError = normalized;
 
       console.warn(
-        `[AI Nexus AI] Error (${operation}) bot=${chatbotId} model=${model} attempt=${totalAttempt}/${MAX_RETRY_ATTEMPTS} httpStatus=${details.httpStatus ?? 'unknown'} geminiStatus=${details.geminiStatus ?? 'unknown'} code=${normalized.code} retryable=${retryable} durationMs=${Date.now() - startedAt} message="${details.message.slice(0, 500)}"`
+        `[AI Nexus AI] Error (${operation}) bot=${chatbotId} model=${model} attempt=${totalAttempt}/${MAX_RETRY_ATTEMPTS} httpStatus=${details.httpStatus ?? 'unknown'} geminiStatus=${details.geminiStatus ?? 'unknown'} code=${normalized.code} retryable=${retryable} retryAfterMs=${details.retryAfterMs ?? 'none'} durationMs=${Date.now() - startedAt} message="${details.message.slice(0, 500)}"`
       );
 
       if (!retryable) {
@@ -490,45 +768,63 @@ export async function executeWithRetryAndFallback<T>(
 
       if (isDailyQuota) {
         if (nextModel) {
+          const switchDelayMs = 150 + Math.floor(randomFn() * 150);
           console.warn(
-            `[AI Nexus AI] Model ${model} daily quota exhausted (429); skipping retries and switching to ${nextModel} for bot=${chatbotId}.`
+            `[AI Nexus AI] Daily quota reached on model=${model}; switching to fallback model=${nextModel} attempt=${totalAttempt + 1}/${MAX_RETRY_ATTEMPTS} delayMs=${switchDelayMs} bot=${chatbotId}`
           );
+          deps.onRetry?.({
+            attempt: totalAttempt + 1,
+            maxAttempts: MAX_RETRY_ATTEMPTS,
+            delayMs: switchDelayMs,
+            model: nextModel,
+            code: normalized.code,
+          });
           modelIdx += 1;
           sameModelAttempts = 0;
-          await sleep(150 + Math.floor(Math.random() * 150));
+          await sleep(switchDelayMs, signal);
           continue;
         }
-        // Do not repeatedly retry a model whose daily quota is exhausted when no fallback remains
+        // Do not repeatedly retry a model whose daily quota is exhausted when no fallback exists
         break;
       }
 
+      let targetModel = model;
       if (
-        normalized.code === 'RESOURCE_EXHAUSTED' ||
-        normalized.code === 'UPSTREAM_TIMEOUT'
+        (normalized.code === 'RESOURCE_EXHAUSTED' ||
+          normalized.code === 'UPSTREAM_TIMEOUT') &&
+        nextModel
       ) {
-        if (nextModel) {
-          console.warn(
-            `[AI Nexus AI] Model ${model} failed (${normalized.code}); switching to compatible model=${nextModel} for bot=${chatbotId}.`
-          );
-          modelIdx += 1;
-          sameModelAttempts = 0;
-          await sleep(150 + Math.floor(Math.random() * 200));
-          continue;
-        }
+        targetModel = nextModel;
+        modelIdx += 1;
+        sameModelAttempts = 0;
       } else if (
         (sameModelAttempts >= 2 || totalAttempt + 1 === MAX_RETRY_ATTEMPTS) &&
         nextModel
       ) {
-        console.warn(
-          `[AI Nexus AI] Switching from overloaded model=${model} to compatible model=${nextModel} for bot=${chatbotId}.`
-        );
+        targetModel = nextModel;
         modelIdx += 1;
         sameModelAttempts = 0;
       }
 
-      const jitter = Math.floor(Math.random() * 350);
-      const delayMs = BASE_BACKOFF_MS * Math.pow(2, totalAttempt - 1) + jitter;
-      await sleep(delayMs);
+      const delayMs = computeRetryDelayMs(
+        totalAttempt,
+        details.retryAfterMs,
+        randomFn
+      );
+
+      console.warn(
+        `[AI Nexus AI] Scheduling retry (${operation}) bot=${chatbotId} failedModel=${model} nextModel=${targetModel} attempt=${totalAttempt + 1}/${MAX_RETRY_ATTEMPTS} delayMs=${delayMs}`
+      );
+
+      deps.onRetry?.({
+        attempt: totalAttempt + 1,
+        maxAttempts: MAX_RETRY_ATTEMPTS,
+        delayMs,
+        model: targetModel,
+        code: normalized.code,
+      });
+
+      await sleep(delayMs, signal);
     }
   }
 
@@ -539,7 +835,11 @@ export async function executeWithRetryAndFallback<T>(
   throw (
     lastNormalizedError ||
     primaryError ||
-    new AIServiceError('AI request failed.', 502, 'UPSTREAM_ERROR')
+    new AIServiceError(
+      'Unable to reach the AI assistant right now. Please try again shortly.',
+      502,
+      'UPSTREAM_ERROR'
+    )
   );
 }
 
@@ -578,6 +878,10 @@ export async function runGeminiTopicValidation(
   };
 }
 
+export interface RunGeminiStreamDeps extends RetryExecutionDeps {
+  clientFactory?: (apiKey: string, missingKeyMessage: string) => GoogleGenAI;
+}
+
 export async function runGeminiStreamReply(
   apiKey: string,
   missingKeyMessage: string,
@@ -585,10 +889,14 @@ export async function runGeminiStreamReply(
   history: ChatHistoryItem[],
   userMessage: string,
   onChunk: (chunkText: string) => void,
-  preferredModels?: string[]
+  preferredModels?: string[],
+  options: StreamReplyOptions & RunGeminiStreamDeps = {}
 ): Promise<string> {
   const bot = CHATBOTS[chatbotId];
-  const ai = createGenAIClient(apiKey, missingKeyMessage);
+  const ai = (options.clientFactory || createGenAIClient)(
+    apiKey,
+    missingKeyMessage
+  );
   const modelChain = getConfiguredModelChain(preferredModels);
 
   const formattedHistory: Content[] = history.slice(-16).map((msg) => ({
@@ -604,6 +912,10 @@ export async function runGeminiStreamReply(
       let emittedAnyChunk = false;
 
       try {
+        if (options.signal?.aborted) {
+          throw createAbortError();
+        }
+
         const chat = ai.chats.create({
           model,
           history: formattedHistory,
@@ -618,13 +930,18 @@ export async function runGeminiStreamReply(
         const stream = await raceWithTimeout(
           chat.sendMessageStream({
             message: userMessage,
+            config: options.signal ? { abortSignal: options.signal } : undefined,
           }),
           FIRST_BYTE_TIMEOUT_MS,
-          `stream-open:${model}`
+          `stream-open:${model}`,
+          options.signal
         );
 
         let fullText = '';
         for await (const chunk of stream) {
+          if (options.signal?.aborted) {
+            throw createAbortError();
+          }
           const piece = chunk.text || '';
           if (piece) {
             emittedAnyChunk = true;
@@ -645,13 +962,24 @@ export async function runGeminiStreamReply(
 
         return fullText;
       } catch (err) {
+        if (options.signal?.aborted || isAbortLikeError(err)) {
+          throw createAbortError();
+        }
         if (emittedAnyChunk) {
           const normalized = normalizeGeminiError(err, model);
           normalized.alreadyStreamed = true;
+          normalized.message =
+            'The connection was interrupted mid-response. The partial answer has been kept below—click Retry to generate a complete response.';
           throw normalized;
         }
         throw err;
       }
+    },
+    {
+      signal: options.signal,
+      onRetry: options.onRetry,
+      sleep: options.sleep,
+      random: options.random,
     }
   );
 }

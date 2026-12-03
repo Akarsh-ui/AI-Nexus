@@ -183,6 +183,12 @@ export const api = {
 
 export interface StreamCallbacks {
   onInit?: (data: { conversationId: string; title: string; chatbotId: ChatbotId }) => void;
+  onStatus?: (data: {
+    state: string;
+    attempt?: number;
+    maxAttempts?: number;
+    message: string;
+  }) => void;
   onChunk: (text: string) => void;
   onDone: (data: {
     conversationId: string;
@@ -195,8 +201,8 @@ export interface StreamCallbacks {
     error: string;
     code?: string;
     httpStatus?: number;
-    geminiStatus?: string;
-    model?: string;
+    alreadyStreamed?: boolean;
+    partialContent?: string;
     discardedEmptyConversation?: boolean;
   }) => void;
 }
@@ -254,6 +260,7 @@ export async function streamSseChat(
   const decoder = new TextDecoder();
   let buffer = '';
   let receivedTerminalEvent = false;
+  let accumulatedText = '';
 
   const processFrame = (frame: string) => {
     const trimmedFrame = frame.trim();
@@ -277,14 +284,26 @@ export async function streamSseChat(
       const payload = JSON.parse(dataLine);
       if (eventName === 'init') {
         callbacks.onInit?.(payload);
+      } else if (eventName === 'status') {
+        callbacks.onStatus?.(payload);
       } else if (eventName === 'chunk') {
-        callbacks.onChunk(payload.text || '');
+        const piece = payload.text || '';
+        if (piece) {
+          accumulatedText += piece;
+        }
+        callbacks.onChunk(piece);
       } else if (eventName === 'done') {
         receivedTerminalEvent = true;
         callbacks.onDone(payload);
       } else if (eventName === 'error') {
         receivedTerminalEvent = true;
-        callbacks.onError(payload);
+        callbacks.onError({
+          ...payload,
+          partialContent:
+            payload.partialContent ?? (accumulatedText || undefined),
+          alreadyStreamed:
+            payload.alreadyStreamed ?? accumulatedText.length > 0,
+        });
       }
     } catch {
       // Ignore malformed SSE frame
@@ -313,8 +332,13 @@ export async function streamSseChat(
 
     if (!receivedTerminalEvent) {
       callbacks.onError({
-        error: 'The response stream ended unexpectedly. Please try sending your message again.',
+        error:
+          accumulatedText.length > 0
+            ? 'The connection was interrupted mid-response. The partial answer has been kept below—click Retry to generate a complete response.'
+            : 'The response stream ended unexpectedly. Please try sending your message again.',
         code: 'STREAM_INTERRUPTED',
+        alreadyStreamed: accumulatedText.length > 0,
+        partialContent: accumulatedText || undefined,
       });
     }
   } catch (err) {
@@ -323,8 +347,13 @@ export async function streamSseChat(
         callbacks.onError({ error: 'Request was cancelled.', code: 'ABORTED' });
       } else {
         callbacks.onError({
-          error: 'Connection interrupted while streaming the response. Please try again.',
+          error:
+            accumulatedText.length > 0
+              ? 'Connection interrupted while streaming. The partial answer has been kept below—click Retry to generate a complete response.'
+              : 'Connection interrupted while streaming the response. Please try again.',
           code: 'STREAM_READ_ERROR',
+          alreadyStreamed: accumulatedText.length > 0,
+          partialContent: accumulatedText || undefined,
         });
       }
     }

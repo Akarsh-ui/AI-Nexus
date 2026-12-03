@@ -5,8 +5,14 @@ import {
   type ChatHistoryItem,
   type TopicValidationResult,
 } from '../providers/ai/index.ts';
+import type { RetryStatusInfo, StreamReplyOptions } from '../providers/ai/AIProvider.ts';
 
-export { AIServiceError as GeminiServiceError, type TopicValidationResult };
+export {
+  AIServiceError as GeminiServiceError,
+  type RetryStatusInfo,
+  type StreamReplyOptions,
+  type TopicValidationResult,
+};
 
 export function isAIConfigured(): boolean {
   return getAIProvider().isConfigured();
@@ -24,7 +30,14 @@ export function streamChatbotResponse(
   chatbotId: ChatbotId,
   history: ChatHistoryItem[],
   userMessage: string,
-  onChunk: (chunkText: string) => void
+  onChunk: (chunkText: string) => void,
+  options?: StreamReplyOptions
 ): Promise<string> {
-  return getAIProvider().streamReply(chatbotId, history, userMessage, onChunk);
+  return getAIProvider().streamReply(
+    chatbotId,
+    history,
+    userMessage,
+    onChunk,
+    options
+  );
 }
