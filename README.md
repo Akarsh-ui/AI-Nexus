@@ -6,7 +6,7 @@ Instead of using one general-purpose chatbot for every task, AI Nexus provides f
 
 ## 🚀 Live Deployment
 
-**Live Demo:** `https://YOUR-DEPLOYED-APP-URL-HERE`
+**Live Demo:**  https://ai-nexus-1-jonc.onrender.com
 
 **GitHub Repository:** https://github.com/Akarsh-ui/AI-Nexus
 
