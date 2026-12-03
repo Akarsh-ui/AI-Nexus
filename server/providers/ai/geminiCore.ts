@@ -14,22 +14,65 @@ export const DEFAULT_FALLBACK_CHAT_MODELS = [
   'gemini-3.1-flash-lite',
 ] as const;
 
-export const MAX_RETRY_ATTEMPTS = 4; // 1 initial attempt + up to 3 automatic retries
+export const MAX_RETRY_ATTEMPTS = 4; // Upper cap across configured models
 export const BASE_BACKOFF_MS = 1000; // 1s -> 2s -> 4s
 export const MAX_RETRY_DELAY_MS = 10_000;
 export const MAX_JITTER_MS = 350;
-const FIRST_BYTE_TIMEOUT_MS = 25_000;
-const OVERLOAD_COOLDOWN_MS = 45_000;
+export const FIRST_BYTE_TIMEOUT_MS = 25_000;
+export const STREAM_IDLE_TIMEOUT_MS = 45_000;
+
+const OVERLOAD_COOLDOWN_MS = 30_000;
+const TIMEOUT_COOLDOWN_MS = 30_000;
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
 const DAILY_QUOTA_COOLDOWN_MS = 60 * 60_000;
+const INVALID_MODEL_COOLDOWN_MS = 60 * 60_000;
 
-// Short-lived overload/RPM cooldowns vs daily-quota exhaustion tracking
-const modelCooldownUntil = new Map<string, number>();
-const dailyExhaustedUntil = new Map<string, number>();
+export type CooldownReason =
+  | 'overload'
+  | 'timeout'
+  | 'rate_limit'
+  | 'daily_quota'
+  | 'invalid_model';
+
+export type ErrorCategory =
+  | 'OVERLOAD'
+  | 'RATE_LIMIT'
+  | 'DAILY_QUOTA'
+  | 'UPSTREAM_TIMEOUT'
+  | 'INVALID_MODEL'
+  | 'BAD_GATEWAY'
+  | 'INTERNAL'
+  | 'NETWORK_ERROR'
+  | 'AUTH_ERROR'
+  | 'UNSUPPORTED_LOCATION'
+  | 'INVALID_ARGUMENT'
+  | 'ABORTED'
+  | 'EMPTY_RESPONSE'
+  | 'UPSTREAM_ERROR';
+
+interface ModelCooldownEntry {
+  until: number;
+  reason: CooldownReason;
+}
+
+// Tracks per-model cooldowns, rate limits, daily quota exhaustion, and invalid models
+const modelCooldowns = new Map<string, ModelCooldownEntry>();
 
 export function resetModelCooldowns(): void {
-  modelCooldownUntil.clear();
-  dailyExhaustedUntil.clear();
+  modelCooldowns.clear();
+}
+
+export function getModelCooldownSnapshot(): Record<string, ModelCooldownEntry> {
+  const now = Date.now();
+  const snapshot: Record<string, ModelCooldownEntry> = {};
+  for (const [model, entry] of modelCooldowns.entries()) {
+    if (entry.until > now) {
+      snapshot[model] = { ...entry };
+    } else {
+      modelCooldowns.delete(model);
+    }
+  }
+  return snapshot;
 }
 
 export function getConfiguredModelChain(preferredModels?: string[]): string[] {
@@ -137,6 +180,9 @@ function sanitizeForLog(text: string): string {
   return text
     .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_API_KEY]')
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+    .replace(/mongodb(?:\+srv)?:\/\/[^\s"']+/gi, 'mongodb://[REDACTED]')
+    .replace(/eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}/g, '[REDACTED_JWT]')
+    .replace(/(?:api[_-]?key|token|secret|password)=([^\s&"']+)/gi, (match, _val) => `${match.split('=')[0]}=[REDACTED]`)
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -282,7 +328,7 @@ export function extractErrorDetails(err: unknown): ParsedErrorDetails {
       httpStatus: err.status,
       geminiStatus: err.geminiStatus || err.code,
       retryAfterMs: readRetryAfterHeader(err),
-      message: err.message,
+      message: sanitizeForLog(err.message),
     };
   }
 
@@ -364,6 +410,12 @@ function isUnsupportedLocationMessage(upperText: string): boolean {
   );
 }
 
+function isDailyQuotaMessage(message: string): boolean {
+  return /per[\s_-]?day|daily|requests_per_day|free_tier_requests|retry in \d+h/i.test(
+    message
+  );
+}
+
 function isNonRetryableError(details: ParsedErrorDetails): boolean {
   if (
     details.httpStatus &&
@@ -381,6 +433,7 @@ function isNonRetryableError(details: ParsedErrorDetails): boolean {
     upper.includes('PERMISSION_DENIED') ||
     upper.includes('INVALID_ARGUMENT') ||
     upper.includes('NOT_FOUND') ||
+    upper.includes('INVALID_MODEL_CONFIG') ||
     upper.includes('MISSING_GEMINI_API_KEY') ||
     isUnsupportedLocationMessage(upper)
   );
@@ -412,6 +465,7 @@ export function isTemporaryError(details: ParsedErrorDetails): boolean {
     upper.includes('BAD_GATEWAY') ||
     upper.includes('BAD GATEWAY') ||
     upper.includes('DEADLINE_EXCEEDED') ||
+    upper.includes('UPSTREAM_TIMEOUT') ||
     upper.includes('GATEWAY TIMEOUT') ||
     upper.includes('REQUEST TIMEOUT') ||
     upper.includes('ECONNRESET') ||
@@ -431,6 +485,29 @@ export function isTemporaryError(details: ParsedErrorDetails): boolean {
     upper.includes('FETCH FAILED') ||
     upper.includes('NETWORK ERROR')
   );
+}
+
+function classifyErrorCategory(
+  details: ParsedErrorDetails,
+  normalized: AIServiceError
+): ErrorCategory {
+  if (normalized.code === 'ABORTED') return 'ABORTED';
+  if (normalized.code === 'MISSING_GEMINI_API_KEY' || normalized.code === 'API_KEY_INVALID' || normalized.code === 'UNAUTHENTICATED' || normalized.code === 'PERMISSION_DENIED') {
+    return 'AUTH_ERROR';
+  }
+  if (normalized.code === 'UNSUPPORTED_LOCATION') return 'UNSUPPORTED_LOCATION';
+  if (normalized.code === 'INVALID_ARGUMENT') return 'INVALID_ARGUMENT';
+  if (normalized.code === 'NOT_FOUND' || normalized.code === 'INVALID_MODEL_CONFIG') return 'INVALID_MODEL';
+  if (normalized.code === 'UPSTREAM_TIMEOUT') return 'UPSTREAM_TIMEOUT';
+  if (normalized.code === 'RESOURCE_EXHAUSTED') {
+    return isDailyQuotaMessage(details.message) ? 'DAILY_QUOTA' : 'RATE_LIMIT';
+  }
+  if (normalized.code === 'UNAVAILABLE') return 'OVERLOAD';
+  if (normalized.code === 'BAD_GATEWAY') return 'BAD_GATEWAY';
+  if (normalized.code === 'INTERNAL') return 'INTERNAL';
+  if (normalized.code === 'EMPTY_RESPONSE') return 'EMPTY_RESPONSE';
+  if (details.networkCode) return 'NETWORK_ERROR';
+  return 'UPSTREAM_ERROR';
 }
 
 export function computeRetryDelayMs(
@@ -528,7 +605,7 @@ export function normalizeGeminiError(err: unknown, model?: string): AIServiceErr
 
   if (details.httpStatus === 404 || upper.includes('NOT_FOUND')) {
     return new AIServiceError(
-      'The configured AI model is currently unsupported or unavailable.',
+      'The configured AI model is invalid or unsupported for this API project. Please verify GEMINI_MODEL and GEMINI_FALLBACK_MODELS.',
       404,
       'NOT_FOUND',
       details.geminiStatus || 'NOT_FOUND',
@@ -538,10 +615,28 @@ export function normalizeGeminiError(err: unknown, model?: string): AIServiceErr
 
   if (details.httpStatus === 429 || upper.includes('RESOURCE_EXHAUSTED')) {
     return new AIServiceError(
-      'The AI service is currently at capacity. Please wait a brief moment and try again.',
+      isDailyQuotaMessage(details.message)
+        ? 'The AI service has reached its daily usage quota. Please try again after the quota resets or update your API tier.'
+        : 'The AI service is currently rate-limited due to high request volume. Please wait a brief moment and try again.',
       429,
       'RESOURCE_EXHAUSTED',
       details.geminiStatus || 'RESOURCE_EXHAUSTED',
+      model
+    );
+  }
+
+  if (
+    details.httpStatus === 504 ||
+    upper.includes('ETIMEDOUT') ||
+    upper.includes('DEADLINE_EXCEEDED') ||
+    upper.includes('UPSTREAM_TIMEOUT') ||
+    upper.includes('GATEWAY TIMEOUT')
+  ) {
+    return new AIServiceError(
+      'The AI assistant took too long to respond (upstream timeout). Please try sending your message again.',
+      504,
+      'UPSTREAM_TIMEOUT',
+      details.geminiStatus || 'DEADLINE_EXCEEDED',
       model
     );
   }
@@ -553,7 +648,7 @@ export function normalizeGeminiError(err: unknown, model?: string): AIServiceErr
     upper.includes('OVERLOADED')
   ) {
     return new AIServiceError(
-      'The AI assistant is experiencing temporary high demand. Automatic retries were unsuccessful—please try again in a moment.',
+      'The AI assistant is temporarily overloaded due to high demand. Please try sending your message again in a few moments.',
       503,
       'UNAVAILABLE',
       details.geminiStatus || 'UNAVAILABLE',
@@ -567,21 +662,6 @@ export function normalizeGeminiError(err: unknown, model?: string): AIServiceErr
       500,
       'INTERNAL',
       details.geminiStatus || 'INTERNAL',
-      model
-    );
-  }
-
-  if (
-    details.httpStatus === 504 ||
-    upper.includes('ETIMEDOUT') ||
-    upper.includes('DEADLINE_EXCEEDED') ||
-    upper.includes('GATEWAY TIMEOUT')
-  ) {
-    return new AIServiceError(
-      'The AI assistant took too long to respond. Please try sending your message again.',
-      504,
-      'UPSTREAM_TIMEOUT',
-      details.geminiStatus || 'DEADLINE_EXCEEDED',
       model
     );
   }
@@ -605,87 +685,78 @@ export function normalizeGeminiError(err: unknown, model?: string): AIServiceErr
   );
 }
 
-function isDailyQuotaMessage(message: string): boolean {
-  return /per[\s_-]?day|daily|requests_per_day|free_tier_requests|retry in \d+h/i.test(
-    message
-  );
+interface CandidatePlan {
+  candidates: string[];
+  skippedDailyQuota: string[];
+  skippedInvalidModel: string[];
 }
 
-function orderModelsByAvailability(preferredModels: string[]): string[] {
+function buildCandidatePlan(
+  preferredModels: string[],
+  chatbotId: ChatbotId,
+  operation: string
+): CandidatePlan {
   const now = Date.now();
   const ready: string[] = [];
-  const coolingDown: Array<{ model: string; until: number }> = [];
-  const dailyExhausted: Array<{ model: string; until: number }> = [];
+  const coolingDown: Array<{ model: string; until: number; reason: CooldownReason }> = [];
+  const skippedDailyQuota: string[] = [];
+  const skippedInvalidModel: string[] = [];
 
   for (const model of preferredModels) {
-    const exhaustedUntil = dailyExhaustedUntil.get(model) || 0;
-    if (exhaustedUntil > now) {
-      dailyExhausted.push({ model, until: exhaustedUntil });
+    const entry = modelCooldowns.get(model);
+    if (!entry || entry.until <= now) {
+      if (entry) modelCooldowns.delete(model);
+      ready.push(model);
       continue;
     }
 
-    const until = modelCooldownUntil.get(model) || 0;
-    if (until > now) {
-      coolingDown.push({ model, until });
-    } else {
-      ready.push(model);
+    const remainingMs = entry.until - now;
+    if (entry.reason === 'daily_quota') {
+      skippedDailyQuota.push(model);
+      console.warn(
+        `[AI Nexus AI] Skipping model (${operation}) bot=${chatbotId} model=${model} reason=daily_quota_exhausted remainingMs=${remainingMs}`
+      );
+      continue;
     }
+    if (entry.reason === 'invalid_model') {
+      skippedInvalidModel.push(model);
+      console.warn(
+        `[AI Nexus AI] Skipping model (${operation}) bot=${chatbotId} model=${model} reason=invalid_model remainingMs=${remainingMs}`
+      );
+      continue;
+    }
+
+    console.warn(
+      `[AI Nexus AI] Deferring model (${operation}) bot=${chatbotId} model=${model} reason=${entry.reason}_cooldown remainingMs=${remainingMs}`
+    );
+    coolingDown.push({ model, until: entry.until, reason: entry.reason });
   }
 
   coolingDown.sort((a, b) => a.until - b.until);
-  const available = [...ready, ...coolingDown.map((entry) => entry.model)];
-
-  if (available.length > 0) {
-    return available;
-  }
-
-  dailyExhausted.sort((a, b) => a.until - b.until);
-  return dailyExhausted.length > 0 ? [dailyExhausted[0].model] : preferredModels;
+  return {
+    candidates: [...ready, ...coolingDown.map((c) => c.model)],
+    skippedDailyQuota,
+    skippedInvalidModel,
+  };
 }
 
-function raceWithTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  label: string,
-  signal?: AbortSignal
-): Promise<T> {
-  if (signal?.aborted) {
-    return Promise.reject(createAbortError());
+function setModelCooldown(
+  model: string,
+  reason: CooldownReason,
+  durationMs: number
+): void {
+  const existing = modelCooldowns.get(model);
+  const nextUntil = Date.now() + durationMs;
+  if (!existing || nextUntil > existing.until || reason === 'daily_quota' || reason === 'invalid_model') {
+    modelCooldowns.set(model, { until: nextUntil, reason });
   }
-
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      reject(new Error(`ETIMEDOUT: ${label} timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(createAbortError());
-    };
-
-    signal?.addEventListener('abort', onAbort, { once: true });
-
-    promise.then(
-      (val) => {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
-        resolve(val);
-      },
-      (err) => {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
-        reject(err);
-      }
-    );
-  });
 }
 
 export async function executeWithRetryAndFallback<T>(
   operation: string,
   chatbotId: ChatbotId,
   preferredModels: string[],
-  fn: (model: string) => Promise<T>,
+  fn: (model: string, signal?: AbortSignal) => Promise<T>,
   deps: RetryExecutionDeps = {}
 ): Promise<T> {
   const sleep = deps.sleep || sleepWithAbort;
@@ -693,34 +764,60 @@ export async function executeWithRetryAndFallback<T>(
   const signal = deps.signal;
 
   const configuredChain = getConfiguredModelChain(preferredModels);
-  const orderedModels = orderModelsByAvailability(configuredChain);
+  const plan = buildCandidatePlan(configuredChain, chatbotId, operation);
 
-  let primaryError: AIServiceError | null = null;
-  let lastNormalizedError: AIServiceError | null = null;
-  let modelIdx = 0;
-  let sameModelAttempts = 0;
+  if (plan.candidates.length === 0) {
+    if (plan.skippedInvalidModel.length > 0 && plan.skippedDailyQuota.length === 0) {
+      throw new AIServiceError(
+        'All configured AI models are invalid or unsupported for this API project. Please verify GEMINI_MODEL and GEMINI_FALLBACK_MODELS.',
+        404,
+        'INVALID_MODEL_CONFIG',
+        'NOT_FOUND'
+      );
+    }
+    throw new AIServiceError(
+      'All configured AI models have reached their daily usage quota. Please try again after the quota resets.',
+      429,
+      'RESOURCE_EXHAUSTED',
+      'RESOURCE_EXHAUSTED'
+    );
+  }
 
-  for (let totalAttempt = 1; totalAttempt <= MAX_RETRY_ATTEMPTS; totalAttempt++) {
+  const candidates = plan.candidates;
+  // Never duplicate model attempts across a multi-model chain; allow 1 retry if only a single model is configured/active.
+  const effectiveMaxAttempts =
+    candidates.length > 1
+      ? Math.min(MAX_RETRY_ATTEMPTS, candidates.length)
+      : 2;
+
+  const attemptedModels = new Set<string>();
+  const attemptErrors: Array<{ model: string; error: AIServiceError; category: ErrorCategory }> = [];
+
+  let currentModelIdx = 0;
+
+  for (let totalAttempt = 1; totalAttempt <= effectiveMaxAttempts; totalAttempt++) {
     if (signal?.aborted) {
       throw createAbortError();
     }
 
-    const model = orderedModels[modelIdx];
-    sameModelAttempts += 1;
+    const model = candidates[currentModelIdx];
+    attemptedModels.add(model);
     const startedAt = Date.now();
 
     try {
-      const result = await fn(model);
-      modelCooldownUntil.delete(model);
-      dailyExhaustedUntil.delete(model);
+      const result = await fn(model, signal);
+      modelCooldowns.delete(model);
       if (totalAttempt > 1 || model !== configuredChain[0]) {
         console.log(
-          `[AI Nexus AI] Recovered (${operation}) bot=${chatbotId} model=${model} attempt=${totalAttempt}/${MAX_RETRY_ATTEMPTS} durationMs=${Date.now() - startedAt}`
+          `[AI Nexus AI] Recovered (${operation}) bot=${chatbotId} model=${model} attempt=${totalAttempt}/${effectiveMaxAttempts} durationMs=${Date.now() - startedAt}`
         );
       }
       return result;
     } catch (err) {
-      if (signal?.aborted || isAbortLikeError(err)) {
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
+      if (isAbortLikeError(err) && signal?.aborted) {
         throw createAbortError();
       }
 
@@ -729,112 +826,171 @@ export async function executeWithRetryAndFallback<T>(
       }
 
       const details = extractErrorDetails(err);
-      const retryable = isTemporaryError(details);
       const normalized = normalizeGeminiError(err, model);
-      lastNormalizedError = normalized;
-      if (modelIdx === 0 && !primaryError) primaryError = normalized;
+      const category = classifyErrorCategory(details, normalized);
+      const isModelNotFound = category === 'INVALID_MODEL';
+      const retryable = isTemporaryError(details);
+      const canSwitchOrRetry = retryable || (isModelNotFound && candidates.length > attemptedModels.size);
+
+      attemptErrors.push({ model, error: normalized, category });
 
       console.warn(
-        `[AI Nexus AI] Error (${operation}) bot=${chatbotId} model=${model} attempt=${totalAttempt}/${MAX_RETRY_ATTEMPTS} httpStatus=${details.httpStatus ?? 'unknown'} geminiStatus=${details.geminiStatus ?? 'unknown'} code=${normalized.code} retryable=${retryable} retryAfterMs=${details.retryAfterMs ?? 'none'} durationMs=${Date.now() - startedAt} message="${details.message.slice(0, 500)}"`
+        `[AI Nexus AI] Error (${operation}) bot=${chatbotId} failedModel=${model} category=${category} httpStatus=${details.httpStatus ?? normalized.status ?? 'unknown'} geminiStatus=${details.geminiStatus ?? 'unknown'} code=${normalized.code} retryable=${retryable} attempt=${totalAttempt}/${effectiveMaxAttempts} retryAfterMs=${details.retryAfterMs ?? 'none'} durationMs=${Date.now() - startedAt} message="${details.message.slice(0, 500)}"`
       );
 
-      if (!retryable) {
-        if (modelIdx > 0 && normalized.code === 'NOT_FOUND' && primaryError) {
-          throw primaryError;
+      if (category === 'DAILY_QUOTA') {
+        setModelCooldown(model, 'daily_quota', DAILY_QUOTA_COOLDOWN_MS);
+      } else if (category === 'INVALID_MODEL') {
+        setModelCooldown(model, 'invalid_model', INVALID_MODEL_COOLDOWN_MS);
+      } else if (category === 'RATE_LIMIT') {
+        const cooldownMs = Math.max(RATE_LIMIT_COOLDOWN_MS, details.retryAfterMs || 0);
+        setModelCooldown(model, 'rate_limit', cooldownMs);
+      } else if (category === 'UPSTREAM_TIMEOUT') {
+        setModelCooldown(model, 'timeout', TIMEOUT_COOLDOWN_MS);
+      } else if (category === 'OVERLOAD' || category === 'BAD_GATEWAY' || category === 'INTERNAL' || category === 'NETWORK_ERROR') {
+        setModelCooldown(model, 'overload', OVERLOAD_COOLDOWN_MS);
+      }
+
+      if (!canSwitchOrRetry) {
+        if (isModelNotFound) {
+          break;
         }
         throw normalized;
       }
 
-      const isDailyQuota =
-        normalized.code === 'RESOURCE_EXHAUSTED' &&
-        isDailyQuotaMessage(details.message);
-
-      if (isDailyQuota) {
-        dailyExhaustedUntil.set(model, Date.now() + DAILY_QUOTA_COOLDOWN_MS);
-      } else if (normalized.code === 'RESOURCE_EXHAUSTED') {
-        modelCooldownUntil.set(model, Date.now() + RATE_LIMIT_COOLDOWN_MS);
-      } else if (
-        normalized.code === 'UNAVAILABLE' ||
-        normalized.code === 'UPSTREAM_TIMEOUT'
-      ) {
-        modelCooldownUntil.set(model, Date.now() + OVERLOAD_COOLDOWN_MS);
-      }
-
-      if (totalAttempt >= MAX_RETRY_ATTEMPTS) {
+      if (totalAttempt >= effectiveMaxAttempts) {
         break;
       }
 
-      const nextModel = orderedModels[modelIdx + 1];
+      // Find the next untried model in the candidate chain (never equals `model`)
+      const nextIdx = candidates.findIndex(
+        (candidate) => candidate !== model && !attemptedModels.has(candidate)
+      );
 
-      if (isDailyQuota) {
-        if (nextModel) {
-          const switchDelayMs = 150 + Math.floor(randomFn() * 150);
-          console.warn(
-            `[AI Nexus AI] Daily quota reached on model=${model}; switching to fallback model=${nextModel} attempt=${totalAttempt + 1}/${MAX_RETRY_ATTEMPTS} delayMs=${switchDelayMs} bot=${chatbotId}`
-          );
-          deps.onRetry?.({
-            attempt: totalAttempt + 1,
-            maxAttempts: MAX_RETRY_ATTEMPTS,
-            delayMs: switchDelayMs,
-            model: nextModel,
-            code: normalized.code,
-          });
-          modelIdx += 1;
-          sameModelAttempts = 0;
-          await sleep(switchDelayMs, signal);
-          continue;
-        }
-        // Do not repeatedly retry a model whose daily quota is exhausted when no fallback exists
-        break;
+      if (nextIdx !== -1) {
+        const nextModel = candidates[nextIdx];
+        const isImmediateSwitch =
+          category === 'DAILY_QUOTA' || category === 'INVALID_MODEL';
+        const delayMs = isImmediateSwitch
+          ? 150 + Math.floor(randomFn() * 150)
+          : computeRetryDelayMs(totalAttempt, undefined, randomFn);
+
+        console.warn(
+          `[AI Nexus AI] Switching fallback (${operation}) bot=${chatbotId} failedModel=${model} nextModel=${nextModel} category=${category} retry=${totalAttempt + 1}/${effectiveMaxAttempts} delayMs=${delayMs}`
+        );
+
+        deps.onRetry?.({
+          attempt: totalAttempt + 1,
+          maxAttempts: effectiveMaxAttempts,
+          delayMs,
+          model: nextModel,
+          code: normalized.code,
+        });
+
+        currentModelIdx = nextIdx;
+        await sleep(delayMs, signal);
+        continue;
       }
 
-      let targetModel = model;
+      // Sole remaining candidate: never retry exhausted daily quota or invalid model,
+      // and never log a misleading `nextModel=<sameModel>`.
       if (
-        (normalized.code === 'RESOURCE_EXHAUSTED' ||
-          normalized.code === 'UPSTREAM_TIMEOUT') &&
-        nextModel
+        candidates.length === 1 &&
+        category !== 'DAILY_QUOTA' &&
+        category !== 'INVALID_MODEL'
       ) {
-        targetModel = nextModel;
-        modelIdx += 1;
-        sameModelAttempts = 0;
-      } else if (
-        (sameModelAttempts >= 2 || totalAttempt + 1 === MAX_RETRY_ATTEMPTS) &&
-        nextModel
-      ) {
-        targetModel = nextModel;
-        modelIdx += 1;
-        sameModelAttempts = 0;
+        const delayMs = computeRetryDelayMs(
+          totalAttempt,
+          details.retryAfterMs,
+          randomFn
+        );
+
+        console.warn(
+          `[AI Nexus AI] Retrying sole model (${operation}) bot=${chatbotId} model=${model} category=${category} retry=${totalAttempt + 1}/${effectiveMaxAttempts} delayMs=${delayMs}`
+        );
+
+        deps.onRetry?.({
+          attempt: totalAttempt + 1,
+          maxAttempts: effectiveMaxAttempts,
+          delayMs,
+          model,
+          code: normalized.code,
+        });
+
+        await sleep(delayMs, signal);
+        continue;
       }
 
-      const delayMs = computeRetryDelayMs(
-        totalAttempt,
-        details.retryAfterMs,
-        randomFn
-      );
-
-      console.warn(
-        `[AI Nexus AI] Scheduling retry (${operation}) bot=${chatbotId} failedModel=${model} nextModel=${targetModel} attempt=${totalAttempt + 1}/${MAX_RETRY_ATTEMPTS} delayMs=${delayMs}`
-      );
-
-      deps.onRetry?.({
-        attempt: totalAttempt + 1,
-        maxAttempts: MAX_RETRY_ATTEMPTS,
-        delayMs,
-        model: targetModel,
-        code: normalized.code,
-      });
-
-      await sleep(delayMs, signal);
+      break;
     }
   }
 
-  if (lastNormalizedError?.code === 'NOT_FOUND' && primaryError) {
-    throw primaryError;
+  // Build clear final error when all attempted/configured models failed
+  const totalModelsTriedOrSkipped =
+    attemptedModels.size +
+    plan.skippedDailyQuota.length +
+    plan.skippedInvalidModel.length;
+
+  const allInvalid =
+    attemptErrors.length > 0 &&
+    attemptErrors.every((entry) => entry.category === 'INVALID_MODEL') &&
+    plan.skippedDailyQuota.length === 0;
+
+  if (allInvalid) {
+    throw new AIServiceError(
+      'All configured AI models are invalid or unsupported for this API project. Please verify GEMINI_MODEL and GEMINI_FALLBACK_MODELS.',
+      404,
+      'INVALID_MODEL_CONFIG',
+      'NOT_FOUND',
+      attemptErrors[attemptErrors.length - 1]?.model
+    );
+  }
+
+  const allQuotaExhausted =
+    attemptErrors.length > 0 &&
+    attemptErrors.every(
+      (entry) =>
+        entry.category === 'DAILY_QUOTA' || entry.category === 'RATE_LIMIT'
+    );
+
+  if (allQuotaExhausted) {
+    const anyDaily = attemptErrors.some((entry) => entry.category === 'DAILY_QUOTA');
+    throw new AIServiceError(
+      anyDaily
+        ? 'All configured AI models have reached their daily usage quota. Please try again after quota resets or configure an upgraded API key.'
+        : 'All configured AI models are temporarily rate-limited. Please wait a brief moment and try again.',
+      429,
+      'RESOURCE_EXHAUSTED',
+      'RESOURCE_EXHAUSTED',
+      attemptErrors[attemptErrors.length - 1]?.model
+    );
+  }
+
+  if (totalModelsTriedOrSkipped > 1 && attemptErrors.length > 1) {
+    const allTimeouts = attemptErrors.every(
+      (entry) => entry.category === 'UPSTREAM_TIMEOUT'
+    );
+    if (allTimeouts) {
+      throw new AIServiceError(
+        'All configured AI models timed out before responding. Please try sending your message again.',
+        504,
+        'UPSTREAM_TIMEOUT',
+        'DEADLINE_EXCEEDED',
+        attemptErrors[attemptErrors.length - 1]?.model
+      );
+    }
+
+    throw new AIServiceError(
+      'All configured AI models are currently busy or temporarily unavailable. Please try sending your message again in a few moments.',
+      503,
+      'ALL_MODELS_UNAVAILABLE',
+      'UNAVAILABLE',
+      attemptErrors[attemptErrors.length - 1]?.model
+    );
   }
 
   throw (
-    lastNormalizedError ||
-    primaryError ||
+    attemptErrors[attemptErrors.length - 1]?.error ||
     new AIServiceError(
       'Unable to reach the AI assistant right now. Please try again shortly.',
       502,
@@ -880,6 +1036,8 @@ export async function runGeminiTopicValidation(
 
 export interface RunGeminiStreamDeps extends RetryExecutionDeps {
   clientFactory?: (apiKey: string, missingKeyMessage: string) => GoogleGenAI;
+  firstByteTimeoutMs?: number;
+  streamIdleTimeoutMs?: number;
 }
 
 export async function runGeminiStreamReply(
@@ -898,6 +1056,10 @@ export async function runGeminiStreamReply(
     missingKeyMessage
   );
   const modelChain = getConfiguredModelChain(preferredModels);
+  const firstByteTimeoutMs =
+    options.firstByteTimeoutMs ?? FIRST_BYTE_TIMEOUT_MS;
+  const streamIdleTimeoutMs =
+    options.streamIdleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
 
   const formattedHistory: Content[] = history.slice(-16).map((msg) => ({
     role: msg.role === 'user' ? 'user' : 'model',
@@ -908,14 +1070,73 @@ export async function runGeminiStreamReply(
     'stream-reply',
     chatbotId,
     modelChain,
-    async (model) => {
+    async (model, parentSignal) => {
+      const attemptController = new AbortController();
       let emittedAnyChunk = false;
+      let timedOutKind: 'first_byte' | 'idle' | null = null;
+      let firstByteTimer: ReturnType<typeof setTimeout> | null = null;
+      let idleTimer: ReturnType<typeof setTimeout> | null = null;
+      let activeIterator: AsyncIterator<{ text?: string }> | null = null;
+
+      const onParentAbort = () => {
+        attemptController.abort(createAbortError());
+      };
+
+      if (parentSignal?.aborted) {
+        throw createAbortError();
+      }
+      parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+
+      const clearTimers = () => {
+        if (firstByteTimer) {
+          clearTimeout(firstByteTimer);
+          firstByteTimer = null;
+        }
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+      };
+
+      const armIdleTimer = () => {
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          timedOutKind = 'idle';
+          attemptController.abort(
+            new Error(`ETIMEDOUT: stream-idle:${model} timed out after ${streamIdleTimeoutMs}ms`)
+          );
+        }, streamIdleTimeoutMs);
+      };
+
+      firstByteTimer = setTimeout(() => {
+        timedOutKind = 'first_byte';
+        attemptController.abort(
+          new Error(`ETIMEDOUT: stream-open:${model} timed out after ${firstByteTimeoutMs}ms`)
+        );
+      }, firstByteTimeoutMs);
+
+      const timeoutRacePromise = new Promise<never>((_, reject) => {
+        attemptController.signal.addEventListener(
+          'abort',
+          () => {
+            if (parentSignal?.aborted) {
+              reject(createAbortError());
+              return;
+            }
+            if (timedOutKind) {
+              const ms = timedOutKind === 'first_byte' ? firstByteTimeoutMs : streamIdleTimeoutMs;
+              reject(new Error(`ETIMEDOUT: stream-${timedOutKind}:${model} timed out after ${ms}ms`));
+              return;
+            }
+            reject(createAbortError());
+          },
+          { once: true }
+        );
+      });
+      // Prevent unhandled rejection if the stream completes or errors normally first
+      timeoutRacePromise.catch(() => {});
 
       try {
-        if (options.signal?.aborted) {
-          throw createAbortError();
-        }
-
         const chat = ai.chats.create({
           model,
           history: formattedHistory,
@@ -927,26 +1148,45 @@ export async function runGeminiStreamReply(
           },
         });
 
-        const stream = await raceWithTimeout(
-          chat.sendMessageStream({
-            message: userMessage,
-            config: options.signal ? { abortSignal: options.signal } : undefined,
-          }),
-          FIRST_BYTE_TIMEOUT_MS,
-          `stream-open:${model}`,
-          options.signal
-        );
+        const streamPromise = chat.sendMessageStream({
+          message: userMessage,
+          config: { abortSignal: attemptController.signal },
+        });
+        streamPromise.catch(() => {});
 
+        const stream = await Promise.race([
+          streamPromise,
+          timeoutRacePromise,
+        ]);
+
+        const iterator = stream[Symbol.asyncIterator]();
+        activeIterator = iterator;
         let fullText = '';
-        for await (const chunk of stream) {
-          if (options.signal?.aborted) {
+
+        while (true) {
+          const nextPromise = iterator.next();
+          nextPromise.catch(() => {});
+          const step = await Promise.race([nextPromise, timeoutRacePromise]);
+          if (step.done) break;
+
+          if (attemptController.signal.aborted) {
+            if (parentSignal?.aborted) throw createAbortError();
+            if (timedOutKind) {
+              throw new Error(`ETIMEDOUT: stream-${timedOutKind}:${model} timed out`);
+            }
             throw createAbortError();
           }
-          const piece = chunk.text || '';
+
+          const piece = step.value?.text || '';
           if (piece) {
+            if (!emittedAnyChunk && firstByteTimer) {
+              clearTimeout(firstByteTimer);
+              firstByteTimer = null;
+            }
             emittedAnyChunk = true;
             fullText += piece;
             onChunk(piece);
+            armIdleTimer();
           }
         }
 
@@ -962,17 +1202,30 @@ export async function runGeminiStreamReply(
 
         return fullText;
       } catch (err) {
-        if (options.signal?.aborted || isAbortLikeError(err)) {
+        if (parentSignal?.aborted) {
           throw createAbortError();
         }
+        if (timedOutKind && !emittedAnyChunk) {
+          const ms = timedOutKind === 'first_byte' ? firstByteTimeoutMs : streamIdleTimeoutMs;
+          throw new Error(`ETIMEDOUT: stream-${timedOutKind}:${model} timed out after ${ms}ms`);
+        }
         if (emittedAnyChunk) {
-          const normalized = normalizeGeminiError(err, model);
+          const effectiveErr = timedOutKind
+            ? new Error(`ETIMEDOUT: stream-${timedOutKind}:${model} timed out`)
+            : err;
+          const normalized = normalizeGeminiError(effectiveErr, model);
           normalized.alreadyStreamed = true;
           normalized.message =
             'The connection was interrupted mid-response. The partial answer has been kept below—click Retry to generate a complete response.';
           throw normalized;
         }
         throw err;
+      } finally {
+        clearTimers();
+        parentSignal?.removeEventListener('abort', onParentAbort);
+        if (attemptController.signal.aborted && activeIterator && typeof activeIterator.return === 'function') {
+          await activeIterator.return().catch(() => {});
+        }
       }
     },
     {
